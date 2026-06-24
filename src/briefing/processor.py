@@ -262,6 +262,8 @@ async def _call_anthropic(prompt: str) -> dict[str, Any]:
 
 def _call_claude_cli(prompt: str) -> dict[str, Any]:
     import subprocess
+    import tempfile
+    from pathlib import Path
     from .config import get_config
 
     cfg = get_config()
@@ -271,17 +273,32 @@ def _call_claude_cli(prompt: str) -> dict[str, Any]:
         # fallback: 旧 prompt 用 "# 抓取到的原始条目" 切分
         system_part, _, user_part = prompt.partition("# 抓取到的原始条目")
 
+    # system prompt 和 user prompt 都可能很长(460 条 JSON 拼接),
+    # 直接传命令行超 Windows 32K 限制 → 写到临时文件。
+    # system: --system-prompt-file 读
+    # user:   写到 tmp, 再 cat | claude -p 走 stdin
+    tmp_dir = Path(tempfile.gettempdir())
+    sys_path = tmp_dir / "briefing_system_prompt.md"
+    user_path = tmp_dir / "briefing_user_prompt.md"
+    sys_path.write_text(system_part.strip(), encoding="utf-8")
+    user_path.write_text(user_part.strip(), encoding="utf-8")
+
     cmd = [
         "claude", "-p",
         "--model", cfg.anthropic_model,
-        "--system-prompt", system_part.strip(),
+        "--system-prompt-file", str(sys_path),
         "--output-format", "text",
         "--dangerously-skip-permissions",
-        user_part.strip(),
     ]
-    log.info("调用 claude CLI (model=%s, system=%d 字, user=%d 字)",
-             cfg.anthropic_model, len(system_part), len(user_part))
-    result = subprocess.run(cmd, capture_output=True, timeout=1500)
+    log.info("调用 claude CLI (model=%s, system=%d 字 → %s, user=%d 字 → %s, stdin)",
+             cfg.anthropic_model, len(system_part), sys_path.name, len(user_part), user_path.name)
+    with user_path.open("rb") as stdin_f:
+        result = subprocess.run(
+            cmd,
+            stdin=stdin_f,
+            capture_output=True,
+            timeout=1500,
+        )
     if result.returncode != 0:
         err = result.stderr.decode("utf-8", "ignore")[:500]
         raise RuntimeError(f"claude CLI exit {result.returncode}: {err}")

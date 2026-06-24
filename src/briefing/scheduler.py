@@ -43,7 +43,7 @@ def start_daemon() -> None:
             lambda: asyncio.run(_safe_run()),
             CronTrigger(hour=h, minute=minute, timezone=cfg.timezone),
             id=f"daily_brief_{h:02d}{minute:02d}",
-            name=f"每日新闻简报 {h:02d}:{minute:02d}",
+            name=f"每日市场商机日报 {h:02d}:{minute:02d}",
             max_instances=1,
             coalesce=True,
             misfire_grace_time=600,

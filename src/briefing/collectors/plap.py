@@ -30,6 +30,7 @@ from Crypto.Cipher import PKCS1_v1_5
 from Crypto.PublicKey import RSA
 
 from ..models import NewsItem
+from ..audit import AccessAuditRecorder, AccessEvent
 from .base import BaseCollector
 
 log = logging.getLogger("briefing.collectors.plap")
@@ -122,11 +123,15 @@ class PlapCollector(BaseCollector):
         self.page_size = page_size
         self.sleep = sleep
 
-    async def collect(self) -> list[NewsItem]:
+    async def collect(
+        self,
+        *,
+        recorder: AccessAuditRecorder | None = None,
+    ) -> list[NewsItem]:
         items: list[NewsItem] = []
         async with httpx.AsyncClient(timeout=20.0) as client:
             for p in range(1, self.max_pages + 1):
-                page_items = await self._fetch_page(client, p)
+                page_items = await self._fetch_page(client, p, recorder=recorder)
                 log.info("[%s] 第 %d 页命中 %d 条", self.name, p, len(page_items))
                 items.extend(page_items)
                 if p < self.max_pages and self.sleep > 0:
@@ -142,7 +147,13 @@ class PlapCollector(BaseCollector):
         log.info("[%s] 全量命中 %d 条,去重后 %d 条", self.name, len(items), len(unique))
         return unique
 
-    async def _fetch_page(self, client: httpx.AsyncClient, page_no: int) -> list[NewsItem]:
+    async def _fetch_page(
+        self,
+        client: httpx.AsyncClient,
+        page_no: int,
+        *,
+        recorder: AccessAuditRecorder | None = None,
+    ) -> list[NewsItem]:
         nsssjss = _make_nsssjss()
         params = {
             "siteId": self.site_id,
@@ -172,11 +183,30 @@ class PlapCollector(BaseCollector):
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json, text/javascript, */*; q=0.01",
         }
+        # ===== 接入审计 hook (与 base._get 风格一致) =====
+        started = time.monotonic()
+        ev = AccessEvent(
+            timestamp=datetime.now(timezone.utc),
+            source=self.name,
+            url=self.API_BASE,
+            method="GET",
+            extra={"page": page_no, "page_size": self.page_size},
+        )
         try:
             r = await client.get(self.API_BASE, params=params, headers=headers)
         except Exception as e:  # noqa: BLE001
+            ev.error = f"{type(e).__name__}: {e}"[:200]
+            ev.duration_ms = (time.monotonic() - started) * 1000
+            if recorder is not None:
+                recorder.record(ev)
             log.warning("[%s] 第 %d 页请求失败: %s", self.name, page_no, e)
             return []
+
+        ev.status_code = r.status_code
+        ev.bytes_received = len(r.content)
+        ev.duration_ms = (time.monotonic() - started) * 1000
+        if recorder is not None:
+            recorder.record(ev)
 
         if r.status_code != 200:
             log.warning("[%s] 第 %d 页 HTTP %d", self.name, page_no, r.status_code)

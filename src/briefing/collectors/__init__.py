@@ -1,7 +1,6 @@
 """采集器集合。
 
-支持 5 种 source.type:
-  - rss:           feedparser 抓 RSS/Atom(旧通用新闻源,本期不再使用)
+支持 4 种 source.type:
   - hotlist:       CSS selector 抓热搜(预留)
   - github_trending: GitHub Trending(预留)
   - website:       HTML + CSS selector 抓任意官网(本期竞品采集)
@@ -13,13 +12,13 @@ import asyncio
 import logging
 from typing import Iterable
 
+from ..audit import AccessAuditRecorder
 from ..config import load_sources
 from ..models import NewsItem
 from .base import BaseCollector
 from .github import GitHubTrendingCollector
 from .hotlist import HotListCollector
 from .plap import PlapCollector
-from .rss import RSSCollector
 from .website import WebsiteCollector
 
 log = logging.getLogger("briefing.collectors")
@@ -27,8 +26,6 @@ log = logging.getLogger("briefing.collectors")
 
 def _build_collector(src: dict) -> BaseCollector | None:
     t = src.get("type")
-    if t == "rss":
-        return RSSCollector(name=src["name"], url=src["url"], category=src.get("category", "other"))
     if t == "hotlist":
         return HotListCollector(
             name=src["name"],
@@ -68,8 +65,16 @@ def _build_collector(src: dict) -> BaseCollector | None:
     return None
 
 
-async def collect_all(per_source_concurrency: int = 4) -> list[NewsItem]:
-    """并发抓取所有 enabled 源;失败源不影响整体。"""
+async def collect_all(
+    per_source_concurrency: int = 4,
+    *,
+    recorder: AccessAuditRecorder | None = None,
+) -> list[NewsItem]:
+    """并发抓取所有 enabled 源;失败源不影响整体。
+
+    recorder 透传给各 collector (WebsiteCollector / PlapCollector),
+    内部每次 HTTP 请求会 record 一条 AccessEvent。
+    """
     sources = [s for s in load_sources() if s.get("enabled", True)]
     log.info("待采集源数: %d", len(sources))
     log.info("源清单: %s", ", ".join(s.get("name", "?") for s in sources))
@@ -82,7 +87,7 @@ async def collect_all(per_source_concurrency: int = 4) -> list[NewsItem]:
             return []
         async with sem:
             try:
-                return await c.collect()
+                return await c.collect(recorder=recorder)
             except Exception as e:  # noqa: BLE001
                 log.exception("采集源 %s 失败: %s", src.get("name"), e)
                 return []
@@ -95,8 +100,11 @@ async def collect_all(per_source_concurrency: int = 4) -> list[NewsItem]:
     return items
 
 
-def collect_all_sync() -> list[NewsItem]:
-    return asyncio.run(collect_all())
+def collect_all_sync(
+    *,
+    recorder: AccessAuditRecorder | None = None,
+) -> list[NewsItem]:
+    return asyncio.run(collect_all(recorder=recorder))
 
 
 __all__ = ["collect_all", "collect_all_sync", "NewsItem", "BaseCollector"]

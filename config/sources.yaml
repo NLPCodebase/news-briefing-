@@ -90,12 +90,3 @@ sources:
   page_size: 20
   sleep: 1.5            # 提速 (上次 2.0 太慢)
   enabled: true
-
-# ===================== 已禁用(参考) =====================
-# 旧的 30+ RSS 源已全部停用;若要恢复 RSS,
-# 把对应段 enabled 改 true 即可,但同时需要改 prompts/market_brief.md 让 Claude 识别新 source。
-# - name: CCTV 新闻联播
-#   type: rss
-#   url: http://www.cctv.com/program/rss/02/09/index.xml
-#   category: policy
-#   enabled: false

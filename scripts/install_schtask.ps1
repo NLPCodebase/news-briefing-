@@ -1,7 +1,7 @@
 ﻿# Install-WindowsScheduledTask.ps1
 # 右键 → "使用 PowerShell 运行" 或 "以管理员身份运行"
 #
-# 注册新闻简报任务：每天 08:00、12:00、18:00 各触发一次（2026-06-15 升级为 3 次/天）
+# 注册市场商机日报任务：每天 08:00、12:00、18:00 各触发一次（2026-06-15 升级为 3 次/天）
 # 同一任务挂 3 个 trigger，由 Windows 任务计划程序统一管理
 
 $ErrorActionPreference = "Stop"

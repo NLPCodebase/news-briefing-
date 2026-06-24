@@ -17,8 +17,10 @@ DATA_DIR = PROJECT_ROOT / "data"
 LOGS_DIR = PROJECT_ROOT / "logs"
 BRIEFS_DIR = DATA_DIR / "briefs"
 STATE_DIR = DATA_DIR / "state"
+ARCHIVE_DIR = DATA_DIR / "archive"
+AUDIT_DIR = DATA_DIR / "audit"
 
-for d in (DATA_DIR, LOGS_DIR, BRIEFS_DIR, STATE_DIR):
+for d in (DATA_DIR, LOGS_DIR, BRIEFS_DIR, STATE_DIR, ARCHIVE_DIR, AUDIT_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 # 加载 .env（覆盖已存在的环境变量为 .env 中的值）

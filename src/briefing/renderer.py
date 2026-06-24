@@ -95,6 +95,14 @@ HTML_TEMPLATE = Template("""<!DOCTYPE html>
   {% if snapshot.recent_count %}· 近一周预筛 {{ snapshot.recent_count }} 条{% endif %}{% endif %}{% endif %}
   {% if snapshot.latest %} · 最新条目 {{ snapshot.latest }}{% endif %}
 </div>
+{% if snapshot.audit %}
+<div class="meta-bar" style="border-left:3px solid #722ed1">
+  📋 <strong>接入审计</strong>: <a href="{{ snapshot.audit.docx }}" style="color:#722ed1">{{ snapshot.audit.docx }}</a>
+  · 请求 {{ snapshot.audit.total_requests }} 次 (成功 {{ snapshot.audit.success_count }} / 错误 {{ snapshot.audit.error_count }})
+  · 平均 {{ snapshot.audit.avg_duration_ms }} ms
+  · 风险: {% if snapshot.audit.risk_level == 'LOW' %}🟢{% elif snapshot.audit.risk_level == 'MEDIUM' %}🟡{% else %}🔴{% endif %} {{ snapshot.audit.risk_level }} (score={{ snapshot.audit.risk_score }})
+</div>
+{% endif %}
 {% endif %}
 
 {# ===== 第一段: 当日最新 ===== #}
@@ -263,6 +271,19 @@ def render_markdown(brief: Brief, snapshot: dict | None = None) -> str:
         if recent_count:
             meta += f" · 近一周预筛 {recent_count} 条"
         lines.append(meta)
+
+        # ★ 接入审计 (Word 报告链接)
+        audit = snapshot.get("audit")
+        if audit:
+            risk_emoji = {"LOW": "🟢", "MEDIUM": "🟡", "HIGH": "🔴"}.get(audit.get("risk_level", ""), "⚪")
+            lines.append(
+                f"> 📋 **接入审计**: [{audit.get('docx', '-')}]({audit.get('docx', '-')})"
+                f" · 请求 {audit.get('total_requests', 0)} 次"
+                f" (成功 {audit.get('success_count', 0)} / 错误 {audit.get('error_count', 0)})"
+                f" · 平均 {audit.get('avg_duration_ms', 0)} ms"
+                f" · 风险: {risk_emoji} {audit.get('risk_level', '?')} "
+                f"(score={audit.get('risk_score', 0)})"
+            )
         lines.append("")
 
     # ===== 第一段: 当日最新 =====

@@ -16,8 +16,9 @@ from datetime import datetime, timezone, timedelta
 from loguru import logger
 
 from .archive import ArchiveStore
+from .audit import AccessAuditRecorder, to_docx as audit_to_docx
 from .collectors import collect_all
-from .config import DATA_DIR, LOGS_DIR, get_config, load_user_profile
+from .config import AUDIT_DIR, DATA_DIR, LOGS_DIR, get_config, load_user_profile
 from .dedup_state import get_recent_urls, record_run
 from .models import Brief, NewsItem
 from .processor import process_dual, process_today_only, _score_and_filter_weekly
@@ -141,11 +142,18 @@ async def _run_async(push: bool = True) -> Brief:
     logger.info("开始执行市场商机日报任务 (date={}, mode={}, push={})",
                 today_str(), brief_mode, push)
 
-    # 1. 采集 (4 个竞品 + 1 个招标)
-    raw = await collect_all()
+    # 1. 采集 (4 个竞品 + 1 个招标) —— 同时接入审计
+    audit = AccessAuditRecorder()
+    raw: list[NewsItem] = []
+    try:
+        with audit:
+            raw = await collect_all(recorder=audit)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("采集阶段异常: {}", e)
+        raise
     raw_path = DATA_DIR / "raw_items.json"
     dump_json(raw_path, [r.model_dump(mode="json") for r in raw])
-    logger.info("原始条目: {}, 写入 {}", len(raw), raw_path)
+    logger.info("原始条目: {}, 审计事件: {}, 写入 {}", len(raw), len(audit.events), raw_path)
 
     # 2. 去重 + 屏蔽词
     profile = load_user_profile()
@@ -223,6 +231,35 @@ async def _run_async(push: bool = True) -> Brief:
         len(brief.weekly_competitors) if brief.weekly_competitors else 0,
         len(brief.weekly_themes) if brief.weekly_themes else 0,
     )
+
+    # 7.5 ★ 生成 Word 接入审计报告 (本地落盘, 不发邮件附件)
+    audit_stats = audit.stats_by_source()
+    audit_total = audit.total_stats()
+    risk = audit.risk_rating()
+    docx_path = AUDIT_DIR / f"access_audit_{brief.date}.docx"
+    try:
+        audit_to_docx(audit, brief, docx_path, raw_items=filtered)
+        logger.info("Word 审计报告生成: {} ({:.1f} KB)",
+                    docx_path, docx_path.stat().st_size / 1024)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Word 审计报告生成失败: {}", e)
+
+    brief.snapshot["audit"] = {
+        "events": len(audit.events),
+        "sources": len(audit_stats),
+        "total_requests": audit_total.total_requests,
+        "success_count": audit_total.success_count,
+        "error_count": audit_total.error_count,
+        "avg_duration_ms": audit_total.avg_duration_ms,
+        "qps": audit_total.qps,
+        "docx": str(docx_path.relative_to(DATA_DIR.parent)),
+        "docx_abs": str(docx_path),
+        "risk_level": risk.level,
+        "risk_score": risk.score,
+        "risk_findings": risk.findings,
+    }
+    logger.info("合规风险评级: {} (score={}, findings={} 条)",
+                risk.level, risk.score, len(risk.findings))
 
     # 8. 渲染
     md = render_markdown(brief, snapshot=brief.snapshot)

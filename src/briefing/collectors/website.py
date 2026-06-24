@@ -1,4 +1,4 @@
-"""HTML + CSS selector 采集器,用于无 RSS 的官网 / 公众号文章页。
+"""HTML + CSS selector 采集器,用于无公开 API 的官网 / 公众号文章页。
 
 设计要点:
 - 列表页 URL 由 sources.yaml 给定
@@ -22,6 +22,7 @@ from bs4 import BeautifulSoup
 from bs4.element import Tag
 
 from ..models import NewsItem
+from ..audit import AccessAuditRecorder
 from .base import BaseCollector
 
 log = logging.getLogger("briefing.collectors.website")
@@ -110,11 +111,20 @@ class WebsiteCollector(BaseCollector):
         self.sleep = sleep
         self.detail_summary = detail_summary
 
-    async def collect(self) -> list[NewsItem]:
-        return await self._scrape(self.url)
+    async def collect(
+        self,
+        *,
+        recorder: AccessAuditRecorder | None = None,
+    ) -> list[NewsItem]:
+        return await self._scrape(self.url, recorder=recorder)
 
-    async def _scrape(self, page_url: str) -> list[NewsItem]:
-        html = await self._get(page_url)
+    async def _scrape(
+        self,
+        page_url: str,
+        *,
+        recorder: AccessAuditRecorder | None = None,
+    ) -> list[NewsItem]:
+        html = await self._get(page_url, recorder=recorder)
         soup = BeautifulSoup(html, "lxml")
         items: list[NewsItem] = []
         nodes = soup.select(self.list_selector)
@@ -130,7 +140,7 @@ class WebsiteCollector(BaseCollector):
             # 可选:二次抓详情页拿摘要(默认不开启,慢)
             for it in items[:5]:
                 try:
-                    detail = await self._fetch_summary(it.url)
+                    detail = await self._fetch_summary(it.url, recorder=recorder)
                     if detail:
                         it.summary = detail
                 except Exception:  # noqa: BLE001
@@ -185,7 +195,12 @@ class WebsiteCollector(BaseCollector):
             summary=summary,
         )
 
-    async def _fetch_summary(self, url: str) -> str:
+    async def _fetch_summary(
+        self,
+        url: str,
+        *,
+        recorder: AccessAuditRecorder | None = None,
+    ) -> str:
         """子类可重写;基类暂不实现 detail_summary。"""
         return ""
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "news-briefing"
-version = "0.1.0"
-description = "每日新闻简报智能体（Claude + 163 SMTP）"
+version = "0.4.0"
+description = "七〇六所市场商机日报：4 家竞品官网 + 军队采购网采集，Claude 整理为 2500 字商机日报，163 SMTP 群发 + 本地 Word 接入审计报告"
 requires-python = ">=3.11"
 
 [tool.setuptools.packages.find]

@@ -2,8 +2,10 @@ README.md
 pyproject.toml
 src/briefing/__init__.py
 src/briefing/__main__.py
+src/briefing/archive.py
 src/briefing/cli.py
 src/briefing/config.py
+src/briefing/dedup_state.py
 src/briefing/models.py
 src/briefing/pipeline.py
 src/briefing/processor.py
@@ -14,7 +16,8 @@ src/briefing/collectors/__init__.py
 src/briefing/collectors/base.py
 src/briefing/collectors/github.py
 src/briefing/collectors/hotlist.py
-src/briefing/collectors/rss.py
+src/briefing/collectors/plap.py
+src/briefing/collectors/website.py
 src/briefing/push/__init__.py
 src/briefing/push/mail.py
 src/news_briefing.egg-info/PKG-INFO
