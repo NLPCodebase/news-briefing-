@@ -1,0 +1,5 @@
+Metadata-Version: 2.4
+Name: news-briefing
+Version: 0.1.0
+Summary: 每日新闻简报智能体（Claude + 163 SMTP）
+Requires-Python: >=3.11

@@ -1,0 +1,101 @@
+# =============================================================================
+# 七〇六所市场商机日报 - 订阅源清单
+# 数据来源分两类:
+#   1. 竞品动态:4 个直接竞争对手的官方网站(type: website)
+#   2. 招标商机:军队采购网 plap.mil.cn(type: plap)
+#
+# 字段说明:
+#   type:         website | plap (本期只用到这两类)
+#   list_selector:  列表项容器 CSS selector(必填)
+#   title_selector: 子节点取标题的 CSS(可选,默认整个节点的 text)
+#   link_selector:  子节点取链接的 CSS(默认 "a")
+#   date_selector:  子节点取日期的 CSS(可选;网站会用 li 文本兜底)
+#   base_url:       拼接相对 URL 的基址(默认 = url)
+#   max_pages:      plap 类型专用,翻多少页
+#   page_param:     plap 类型专用,URL 查询参数名
+#   sleep:          plap 类型专用,两次请求间隔秒数
+#
+# 验证:python -m briefing collect-only
+# =============================================================================
+# 2026-06-24 实测结果:
+#   - 28所 / 15所 集团通用同一平台(cetc.com.cn 子域 + zgdk/* URL 模式)
+#     但两所企业要闻页 列表 selector 都是 ul.list_mod2 > li,日期 [YYYY.MM.DD]
+#   - 空天院 列表 selector 是 ul.comment_list > li,日期 YYYY-MM-DD,分页 index_{N-1}.html
+#   - 电科云 cetcssi.com 已过期成广告占位,cetccloud.com DNS 失败
+#     当前替代:把它作为中电太极子品牌跟踪,通过 15所企业要闻覆盖
+# =============================================================================
+
+sources:
+
+# ===================== 竞品 (4 家) =====================
+- name: 电科28所-集团要闻
+  type: website
+  url: http://28.cetc.com.cn/28/319820/319823/index.html
+  list_selector: ul.list_mod2 > li
+  title_selector: ""
+  link_selector: a
+  date_selector: ""
+  base_url: http://28.cetc.com.cn
+  category: competitor-28
+  enabled: true
+
+- name: 电科15所-企业要闻
+  type: website
+  url: http://www.nci.ac.cn/15/338652/338628/index.html
+  list_selector: ul.list_mod2 > li
+  title_selector: ""
+  link_selector: a
+  date_selector: ""
+  base_url: http://www.nci.ac.cn
+  category: competitor-15
+  enabled: true
+
+- name: 电科云-通过中电太极跟踪
+  type: website
+  # ⚠️ 电科云没有独立可用的官网:
+  #   - cetcssi.com 已过期成广告占位(301 到 yx.yixingfw.cn)
+  #   - cetccloud.com DNS 失败
+  #   实际处理:把电科云动态作为"中电太极"子品牌跟踪,
+  #   Claude 会按 source 字段归类到 competitor-cloud 桶。
+  #   注意:此 URL 与 competitor-15 同一来源,会有重复,
+  #   但因 source 名不同,Claude 仍会生成两个独立竞品段。
+  url: http://www.nci.ac.cn/15/338652/338628/index.html
+  list_selector: ul.list_mod2 > li
+  title_selector: ""
+  link_selector: a
+  date_selector: ""
+  base_url: http://www.nci.ac.cn
+  category: competitor-cloud
+  enabled: true
+
+- name: 空天院-科研动态
+  type: website
+  url: https://aircas.cas.cn/dtxw/kydt/
+  list_selector: ul.comment_list > li
+  title_selector: ""
+  link_selector: a
+  date_selector: ""
+  base_url: https://aircas.cas.cn
+  category: competitor-aircas
+  enabled: true
+
+# ===================== 招标 (1 家) =====================
+- name: 军队采购网-采购公告
+  type: plap
+  url: https://www.plap.mil.cn/freecms-glht/site/juncai/cggg/index.html
+  category: tender
+  site_id: 404bb030-5be9-4070-85bd-c94b1473e8de   # 军采子站 UUID, 嵌入在列表页 inline script
+  channel: c5bff13f-21ca-4dac-b158-cb40accd3035  # 频道 UUID, 同上
+  max_pages: 20         # 累积库每天 append,20 页 × 20 条 = 400 条 ≈ 覆盖当天全量
+  page_size: 20
+  sleep: 1.5            # 提速 (上次 2.0 太慢)
+  enabled: true
+
+# ===================== 已禁用(参考) =====================
+# 旧的 30+ RSS 源已全部停用;若要恢复 RSS,
+# 把对应段 enabled 改 true 即可,但同时需要改 prompts/market_brief.md 让 Claude 识别新 source。
+# - name: CCTV 新闻联播
+#   type: rss
+#   url: http://www.cctv.com/program/rss/02/09/index.xml
+#   category: policy
+#   enabled: false

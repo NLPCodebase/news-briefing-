@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "news-briefing"
+version = "0.1.0"
+description = "每日新闻简报智能体（Claude + 163 SMTP）"
+requires-python = ">=3.11"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+briefing = ["../prompts/*.md", "../schemas/*.json", "../config/*.yaml"]

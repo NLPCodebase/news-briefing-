@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["date", "headline_tldr", "competitors", "tenders_by_domain", "actions"],
+  "properties": {
+    "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "headline_tldr": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 5,
+      "items": { "type": "string", "minLength": 8, "maxLength": 200 }
+    },
+    "competitors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "signals", "gold_mine"],
+        "properties": {
+          "name": { "type": "string", "minLength": 2 },
+          "signals": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["title", "url", "summary"],
+              "properties": {
+                "title": { "type": "string", "minLength": 4 },
+                "url": { "type": "string" },
+                "signal_type": { "type": "string" },
+                "published": { "type": "string" },
+                "summary": { "type": "string", "minLength": 20, "maxLength": 300 }
+              }
+            }
+          },
+          "gold_mine": { "type": "string", "minLength": 20, "maxLength": 400 }
+        }
+      }
+    },
+    "tenders_by_domain": {
+      "type": "object",
+      "properties": {
+        "计算机":      { "type": "array", "items": { "$ref": "#/definitions/tender" } },
+        "大数据":      { "type": "array", "items": { "$ref": "#/definitions/tender" } },
+        "网络安全":    { "type": "array", "items": { "$ref": "#/definitions/tender" } },
+        "软件测评":    { "type": "array", "items": { "$ref": "#/definitions/tender" } }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["action", "priority"],
+        "properties": {
+          "action": { "type": "string", "minLength": 10 },
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
+          "rationale": { "type": "string" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "tender": {
+      "type": "object",
+      "required": ["title", "url", "domain", "match_score"],
+      "properties": {
+        "title": { "type": "string" },
+        "url": { "type": "string" },
+        "deadline": { "type": "string" },
+        "budget": { "type": "string" },
+        "buyer": { "type": "string" },
+        "domain": { "type": "string", "enum": ["计算机", "大数据", "网络安全", "软件测评"] },
+        "match_score": { "type": "number", "minimum": 1, "maximum": 10 },
+        "summary": { "type": "string" }
+      }
+    }
+  }
+}

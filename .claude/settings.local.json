@@ -1,0 +1,31 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m briefing run-once)",
+      "Bash(ls c:/Users/86528/news-briefing/config/ && find c:/Users\\\\86528/news-briefing -name \"*.md\" -path \"*prompt*\" 2>/dev/null | head)",
+      "Read(//c/Users86528/**)",
+      "Bash(python -c \"import sys; sys.path.insert\\(0,'src'\\); from briefing.scheduler import _parse_run_hours; print\\('默认时间:', _parse_run_hours\\(\\)\\)\")",
+      "Bash(rm -f data/state/sent_history.json)",
+      "Bash(python -m briefing preview)",
+      "Bash(echo \"Started in background, PID $!\")",
+      "Bash(tail -30 c:/Users\\\\86528\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-86528-news-briefing\\\\779de6e8-b29d-4c26-a38f-1808cdcd637e\\\\tasks\\\\b9sa7yexh.output 2>/dev/null; echo \"---\"; ls c:/Users/86528/news-briefing/logs/preview1.log 2>/dev/null && tail -20 c:/Users/86528/news-briefing/logs/preview1.log)",
+      "Read(//c//**)",
+      "Bash(powershell -NoProfile -Command \"Get-ScheduledTask -TaskName NewsBriefingDaily | Format-List TaskName, State, Author; Write-Host '---Triggers---'; \\(Get-ScheduledTask -TaskName NewsBriefingDaily\\).Triggers | Format-List Type, StartBoundary, DaysOfWeek, Enabled; Write-Host '---LastRun/NextRun---'; Get-ScheduledTaskInfo -TaskName NewsBriefingDaily | Format-List LastRunTime, LastTaskResult, NextRunTime, NumberOfMissedRuns\")",
+      "Bash(powershell -NoProfile -Command \"Get-WinEvent -LogName 'Microsoft-Windows-TaskScheduler/Operational' -MaxEvents 30 -FilterXPath \\\\\"*[System[Provider[@Name='Microsoft-Windows-TaskScheduler'] and \\(EventID=101 or EventID=102 or EventID=103 or EventID=110 or EventID=201 or EventID=202\\)]]\\\\\" 2>&1 | Select-Object TimeCreated, Id, LevelDisplayName, Message | Format-List\")",
+      "Bash(powershell -NoProfile -Command 'Get-WinEvent -LogName '\\\\''Microsoft-Windows-TaskScheduler/Operational'\\\\'' -MaxEvents 200 2>$null | Where-Object { $_.Message -like '\\\\''*NewsBriefing*'\\\\'' -or $_.Message -like '\\\\''*run_once*'\\\\'' } | Select-Object TimeCreated, Id, LevelDisplayName, Message | Format-List')",
+      "Bash(powershell -NoProfile -Command \"Start-ScheduledTask -TaskName NewsBriefingDaily; Start-Sleep -Seconds 5; Write-Host '---'; Get-ScheduledTaskInfo -TaskName NewsBriefingDaily | Format-List LastRunTime, LastTaskResult, NextRunTime\")",
+      "Bash(powershell -NoProfile -Command \"Get-ScheduledTask -TaskName NewsBriefingDaily | Format-List\")",
+      "Bash(powershell -NoProfile -Command '\\(Get-ScheduledTask -TaskName NewsBriefingDaily\\).Actions | ForEach-Object { $_.Execute }')",
+      "Bash(powershell -NoProfile -Command \"Get-ScheduledTask -TaskName NewsBriefingDaily | Select-Object -ExpandProperty Principal\")",
+      "Bash(rm -f logs/_schtask_run.log)",
+      "Bash(powershell -NoProfile -Command \"Start-ScheduledTask -TaskName NewsBriefingDaily; Start-Sleep -Seconds 3; Get-ScheduledTaskInfo -TaskName NewsBriefingDaily | Format-List LastRunTime, LastTaskResult\")",
+      "Bash(\"C:\\\\Python314\\\\python.exe\" -m pip show briefing)",
+      "Bash(\"C:\\\\Python314\\\\python.exe\" -m pip list)",
+      "Bash(\"C:\\\\Python314\\\\python.exe\" -c \"import sys; sys.path.insert\\(0, 'src'\\); import briefing; print\\(briefing.__file__\\); print\\('sys.path[0:3]:', sys.path[0:3]\\)\")",
+      "Bash(\"C:\\\\Python314\\\\python.exe\" -c \"import sys; print\\(sys.executable\\); print\\(sys.path\\)\")",
+      "Bash(python -c \"import sys; print\\(sys.executable\\); print\\(sys.prefix\\)\")",
+      "Bash(\"C:\\\\Python314\\\\python.exe\" -c \"import sys; print\\(sys.executable\\); print\\('CWD:', __import__\\('os'\\).getcwd\\(\\)\\)\")",
+      "Bash(powershell -NoProfile -Command \"Get-ScheduledTaskInfo -TaskName NewsBriefingDaily | Format-List LastRunTime, LastTaskResult, NextRunTime\")"
+    ]
+  }
+}
