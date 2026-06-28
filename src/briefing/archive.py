@@ -76,15 +76,24 @@ class ArchiveStore:
     # 查询
     # =================================================================
     def load_window(self, start: date, end: date) -> list[NewsItem]:
-        """返回 published (或 collected_at 兜底) 在 [start 00:00 UTC, end+1 00:00 UTC) 内的条目。"""
+        """返回 (published 与 collected_at 取较新) 在 [start 00:00 UTC, end+1 00:00 UTC) 内的条目。
+
+        取 max 而非短路:plap 等源返回的条目 published 是发布日(可能很旧),
+        但 collected_at 是我们今天采集的时间——只要采集发生在窗口内,就归入窗口。
+        例:published=2025-11-01, collected_at=2026-06-28 → 归入 2026-06-28 桶。
+        """
         start_dt = datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc)
         end_dt = datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
         out: list[NewsItem] = []
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
         for it in self._iter_items():
-            ts = it.published or it.collected_at
-            if ts is None:
-                continue
-            ts = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+            ts_p = it.published if (it.published and it.published.tzinfo) else (
+                it.published.replace(tzinfo=timezone.utc) if it.published else epoch
+            )
+            ts_c = it.collected_at if (it.collected_at and it.collected_at.tzinfo) else (
+                it.collected_at.replace(tzinfo=timezone.utc) if it.collected_at else epoch
+            )
+            ts = max(ts_p, ts_c)
             if start_dt <= ts < end_dt:
                 out.append(it)
         return out

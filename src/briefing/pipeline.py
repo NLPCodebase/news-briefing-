@@ -1,9 +1,11 @@
-"""主流程:采集 → 去重 → 屏蔽 → 新鲜度 → 累积库 → 两段式简报 → 邮件。
+"""主流程:采集 → 去重 → 屏蔽 → 新鲜度 → 累积库 → 信息收集 3 表 → Word + 邮件。
 
-适配本期「七〇六所市场商机日报」:
-  - 累积库 (archive.py): 每天 collect 后 append, 给 weekly 段提供数据源
-  - 两段式 Brief: today_* (当天) + weekly_* (近一周重要)
-  - BRIEF_MODE=dual (默认) | today_only (回退)
+0.5.x 改造:
+  - 累积库 (archive.py) append 在跨次去重之前 → 累积库成为事实库
+  - 主路径走 process_info (信息收集 3 张表) + info_template.fill_info_template
+  - 邮件挂 1 个 docx 附件 (信息收集 Word)
+  - 审计报告 access_audit_{run_id}.docx 保留本地落盘, 不发邮件
+  - 旧 process_dual (邮件商机日报) 走 .env INFO_MODE=classic 回退
 """
 from __future__ import annotations
 
@@ -18,10 +20,17 @@ from loguru import logger
 from .archive import ArchiveStore
 from .audit import AccessAuditRecorder, to_docx as audit_to_docx
 from .collectors import collect_all
-from .config import AUDIT_DIR, DATA_DIR, LOGS_DIR, get_config, load_user_profile
+from .config import AUDIT_DIR, DATA_DIR, INFO_DIR, LOGS_DIR, get_config, load_user_profile
 from .dedup_state import get_recent_urls, record_run
+from .enrich import enrich_brief
+from .info_template import fill_info_template
 from .models import Brief, NewsItem
-from .processor import process_dual, process_today_only, _score_and_filter_weekly
+from .processor import (
+    process_dual,
+    process_info,
+    process_today_only,
+    _score_and_filter_weekly,
+)
 from .push.mail import send_brief, send_error_notice
 from .renderer import render_markdown
 from .utils import dedupe, dump_json, filter_blocklist, today_str
@@ -86,7 +95,10 @@ def _snapshot_stats(items: list[NewsItem]) -> dict:
 
 
 def _collect_sent_urls(brief: Brief) -> list[str]:
-    """从 Brief 的 today + weekly 两段收集所有 URL, 写去重状态。"""
+    """从 Brief 的 today + weekly 两段收集所有 URL, 写去重状态。
+
+    0.4.x 起 weekly 段只包含招标信息 (weekly_competitors 已移除)。
+    """
     urls: list[str] = []
     for comp in brief.today_competitors:
         for sig in comp.signals:
@@ -96,12 +108,7 @@ def _collect_sent_urls(brief: Brief) -> list[str]:
         for it in items:
             if it.url:
                 urls.append(it.url)
-    # weekly 段 (可选)
-    if brief.weekly_competitors:
-        for comp in brief.weekly_competitors:
-            for sig in comp.signals:
-                if sig.url:
-                    urls.append(sig.url)
+    # weekly 段 (可选, 只看招标)
     if brief.weekly_tenders_by_domain:
         for items in brief.weekly_tenders_by_domain.values():
             for it in items:
@@ -111,6 +118,7 @@ def _collect_sent_urls(brief: Brief) -> list[str]:
 
 
 def _collect_sent_titles(brief: Brief) -> list[str]:
+    """0.4.x: weekly 段只包含招标信息, 不再收集 weekly_competitors。"""
     titles: list[str] = []
     for comp in brief.today_competitors:
         for sig in comp.signals:
@@ -120,11 +128,6 @@ def _collect_sent_titles(brief: Brief) -> list[str]:
         for it in items:
             if it.title:
                 titles.append(it.title)
-    if brief.weekly_competitors:
-        for comp in brief.weekly_competitors:
-            for sig in comp.signals:
-                if sig.title:
-                    titles.append(sig.title)
     if brief.weekly_tenders_by_domain:
         for items in brief.weekly_tenders_by_domain.values():
             for it in items:
@@ -136,11 +139,13 @@ def _collect_sent_titles(brief: Brief) -> list[str]:
 async def _run_async(push: bool = True) -> Brief:
     _setup_logging()
     cfg = get_config()
-    brief_mode = os.environ.get("BRIEF_MODE", "dual")
+    info_mode = os.environ.get("INFO_MODE", "info")       # 0.5.x: info (默认) | classic
+    brief_mode = os.environ.get("BRIEF_MODE", "dual")     # 仅 classic 模式生效
     weekly_window_days = int(os.environ.get("WEEKLY_WINDOW_DAYS", "7"))
+    competitor_window_days = int(os.environ.get("COMPETITOR_WINDOW_DAYS", "14"))
     logger.info("=" * 60)
-    logger.info("开始执行市场商机日报任务 (date={}, mode={}, push={})",
-                today_str(), brief_mode, push)
+    logger.info("开始执行 (date={}, info_mode={}, brief_mode={}, push={})",
+                today_str(), info_mode, brief_mode, push)
 
     # 1. 采集 (4 个竞品 + 1 个招标) —— 同时接入审计
     audit = AccessAuditRecorder()
@@ -161,84 +166,164 @@ async def _run_async(push: bool = True) -> Brief:
     blocked = filter_blocklist(deduped, profile.get("ignore_keywords", []))
     logger.info("去重后: {}, 屏蔽词过滤后: {}", len(deduped), len(blocked))
 
-    # 2.5 新鲜度过滤 (今天抓到的 published 都应是今天, 这步主要兜底老条目)
-    recent_days = int(os.environ.get("RECENT_DAYS", "7"))
-    filtered, stats = _filter_recent(blocked, recent_days)
-    if recent_days > 0:
-        logger.info(
-            "新鲜度过滤(RECENT_DAYS={}, cutoff={}): 丢弃 {} 条过期, 保留 {} 条(含 {} 条无 published)",
-            recent_days,
-            stats["cutoff"].isoformat() if stats["cutoff"] else "-",
-            stats["dropped"], len(filtered), stats["kept_no_date"],
-        )
+    # 3. ★ 累积库: 全量 append (D-2 修复: append 在跨次去重之前; append 用 blocked, 不做 recent 过滤)
+    # 累积库是"事实库"——本次 collect 到的全量都要入库, 不管 published 多旧.
+    # load_today 用 collected_at 兜底, 刚 append 的条目会归入"今天"桶.
+    archive = ArchiveStore()
+    appended = archive.append(blocked)
+    logger.info(
+        "累积库 append: 新增 {} 条 (本批 {} 条, 库总条数见 archive.stats())",
+        appended, len(blocked),
+    )
 
-    # 2.6 跨次简报去重 (sent_history.json 保留 72h 跨次去重)
+    # 3.5 跨次去重: 仅用于"今天要发的邮件段", 不影响累积库入库
+    # 邮件段用 blocked 池 (与累积库入库保持同源) 减去已发 URL.
     sent_urls = get_recent_urls()
-    before = len(filtered)
-    filtered = [it for it in filtered if it.url not in sent_urls]
+    before = len(blocked)
+    filtered = [it for it in blocked if it.url not in sent_urls]
     dup_dropped = before - len(filtered)
     if dup_dropped:
-        logger.info("跨次去重({}h 内已发): 丢弃 {} 条重复 URL, 保留 {} 条",
-                    int(os.environ.get("DEDUP_WINDOW_HOURS", "24")), dup_dropped, len(filtered))
+        logger.info(
+            "邮件段跨次去重({}h 内已发): 丢弃 {} 条重复 URL, 保留 {} 条 (累积库不受影响)",
+            int(os.environ.get("DEDUP_WINDOW_HOURS", "24")),
+            dup_dropped, len(filtered),
+        )
 
-    snapshot = _snapshot_stats(filtered)
+    # 2.5 新鲜度过滤 (供 snapshot 统计; 入库已不受此约束)
+    recent_days = int(os.environ.get("RECENT_DAYS", "7"))
+    filtered_for_archive, stats = _filter_recent(blocked, recent_days)
+    if recent_days > 0:
+        logger.info(
+            "新鲜度过滤(RECENT_DAYS={}, cutoff={}, 仅作统计): 丢弃 {} 条过期, 保留 {} 条(含 {} 条无 published)",
+            recent_days,
+            stats["cutoff"].isoformat() if stats["cutoff"] else "-",
+            stats["dropped"], len(filtered_for_archive), stats["kept_no_date"],
+        )
+
+    snapshot = _snapshot_stats(filtered_for_archive)   # snapshot 用全量统计
     by_source: dict[str, int] = {}
-    for it in filtered:
+    for it in filtered_for_archive:
         by_source[it.source] = by_source.get(it.source, 0) + 1
-    logger.info("数据快照: 共 {} 条; 各源: {}", snapshot["total"], by_source)
-
-    # 3. 累积库: 把今天抓到的 (含跨次去重后剩下的) append 进 archive
-    archive = ArchiveStore()
-    appended = archive.append(filtered)
-    logger.info("累积库 append: 新增 {} 条 (去重前 {} 条, 库总条数见 archive.stats())",
-                appended, len(filtered))
+    logger.info("数据快照: 共 {} 条 (全量); 各源: {}", snapshot["total"], by_source)
 
     # 4. 从累积库取两桶
     today_items: list[NewsItem]
     weekly_items: list[NewsItem]
-    if brief_mode == "today_only":
-        # 回退路径: 不查累积库, 直接用今天过滤后的
+    if info_mode == "info":
+        # 新流程: 直接用累积库 today 段 (含跨次去重前的全量) + weekly 段
+        today_items = archive.load_today()
+        weekly_items = archive.load_recent(days=weekly_window_days, exclude_today=True)
+    elif brief_mode == "today_only":
         today_items = filtered
         weekly_items = []
     else:
         today_items = archive.load_today()
         weekly_items = archive.load_recent(days=weekly_window_days, exclude_today=True)
+        weekly_items = [it for it in weekly_items if it.category == "tender"]
+        logger.info(
+            "classic 模式: weekly 段已过滤为仅招标类 (category=tender): 保留 {} 条",
+            len(weekly_items),
+        )
 
-    # 5. 预筛 weekly (避免塞 460 条)
-    if weekly_items:
+    # 4.5 ★ 竞品桶: 独立窗口 (默认 14 天, 含今天), 仅 category=competitor-*
+    # Table 2 的"近 14 天竞品动态"由这段喂给 Claude, 与 weekly 招标上下文互不影响。
+    competitor_items: list[NewsItem] = []
+    if info_mode == "info":
+        raw_competitor = archive.load_recent(
+            days=competitor_window_days, exclude_today=False,
+        )
+        competitor_items = [
+            it for it in raw_competitor
+            if (it.category or "").startswith("competitor-")
+        ]
+        logger.info(
+            "竞品桶 ({} 天窗口): 候选 {} 条, 过滤 category=competitor-* 后 {} 条",
+            competitor_window_days, len(raw_competitor), len(competitor_items),
+        )
+
+    # 5. 预筛 weekly (避免塞 460 条) — 仅 classic 模式用
+    if info_mode == "classic" and weekly_items:
         weekly_items = _score_and_filter_weekly(weekly_items, today_items, max_n=120)
     logger.info("两桶大小: today={}, weekly={}", len(today_items), len(weekly_items))
 
     # 6. Claude 处理
-    if brief_mode == "today_only":
+    info_docx_path: Path | None = None
+    if info_mode == "info":
+        # 0.5.x 新流程
+        brief = await process_info(
+            today_items, weekly_items, weekly_window_days,
+            competitor_items=competitor_items,
+            competitor_window_days=competitor_window_days,
+        )
+
+        # 6.4 ★ 访问 plap 公告页补全 budget/max_price
+        # Claude 看不到 URL 后的网页内容, 这步直接抓 HTML 解析, 填空不覆盖 Claude 已填值。
+        # 默认只对 source_platform 含"军采网"的项目做访问 (竞品官网页面格式各异, 易误解析)
+        try:
+            enrich_stats = await enrich_brief(brief)
+            logger.info(
+                "URL 补全: 访问 {} 个 plap 链接, 补全 budget={}, max_price={}",
+                enrich_stats["urls"], enrich_stats["filled_intent"],
+                enrich_stats["filled_purchase"],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.exception("URL 补全阶段异常 (不影响下游): {}", e)
+
+        # 6.5 ★ 生成信息收集 Word (横向 A4, 按 信息收集.docx 模板)
+        info_docx_path = INFO_DIR / f"info_collection_{brief.date}.docx"
+        try:
+            fill_info_template(
+                [t.model_dump() for t in brief.intent_tenders],
+                [t.model_dump() for t in brief.purchase_tenders],
+                [c.model_dump() for c in brief.competitor_procurement],
+                info_docx_path,
+            )
+            logger.info(
+                "信息收集 Word 生成: {} ({:.1f} KB) — "
+                "intent={} purchase={} competitors={}",
+                info_docx_path, info_docx_path.stat().st_size / 1024,
+                len(brief.intent_tenders), len(brief.purchase_tenders),
+                len(brief.competitor_procurement),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.exception("信息收集 Word 生成失败: {}", e)
+            info_docx_path = None
+    elif brief_mode == "today_only":
         brief = await process_today_only(filtered)
     else:
         brief = await process_dual(today_items, weekly_items, weekly_window_days)
 
-    # 7. snapshot 注入 (现在显式是 Brief 字段, 不再用 __dict__ hack)
+    # 7. snapshot 注入
     brief.snapshot = snapshot
     brief.snapshot["archive_total"] = archive.stats().get("total")
     brief.snapshot["weekly_window_days"] = weekly_window_days
     brief.snapshot["recent_count"] = len(weekly_items)
     brief.snapshot["today_count"] = len(today_items)
 
-    logger.info(
-        "Claude 生成: today_competitors={} 家, today_tenders={} 条, today_actions={} 条; "
-        "weekly_competitors={}, weekly_themes={}",
-        sum(1 for c in brief.today_competitors if c.signals),
-        sum(len(v) for v in brief.today_tenders_by_domain.values()),
-        len(brief.today_actions),
-        len(brief.weekly_competitors) if brief.weekly_competitors else 0,
-        len(brief.weekly_themes) if brief.weekly_themes else 0,
-    )
+    if info_mode == "info":
+        logger.info(
+            "Claude 生成 (info 模式): intent_tenders={} (omitted={}), "
+            "purchase_tenders={} (omitted={}), competitor_procurement={}",
+            len(brief.intent_tenders), brief.omitted_count.intent_omitted,
+            len(brief.purchase_tenders), brief.omitted_count.purchase_omitted,
+            len(brief.competitor_procurement),
+        )
+    else:
+        logger.info(
+            "Claude 生成 (classic 模式): today_competitors={} 家, today_tenders={} 条; "
+            "weekly_themes={}",
+            sum(1 for c in brief.today_competitors if c.signals),
+            sum(len(v) for v in brief.today_tenders_by_domain.values()),
+            len(brief.weekly_themes) if brief.weekly_themes else 0,
+        )
 
     # 7.5 ★ 生成 Word 接入审计报告 (本地落盘, 不发邮件附件)
     audit_stats = audit.stats_by_source()
     audit_total = audit.total_stats()
     risk = audit.risk_rating()
-    docx_path = AUDIT_DIR / f"access_audit_{brief.date}.docx"
+    docx_path = AUDIT_DIR / f"access_audit_{audit.run_id}.docx"
     try:
-        audit_to_docx(audit, brief, docx_path, raw_items=filtered)
+        audit_to_docx(audit, brief, docx_path, raw_items=filtered_for_archive)
         logger.info("Word 审计报告生成: {} ({:.1f} KB)",
                     docx_path, docx_path.stat().st_size / 1024)
     except Exception as e:  # noqa: BLE001
@@ -258,19 +343,39 @@ async def _run_async(push: bool = True) -> Brief:
         "risk_score": risk.score,
         "risk_findings": risk.findings,
     }
+    if info_docx_path:
+        brief.snapshot["info_docx"] = str(info_docx_path.relative_to(DATA_DIR.parent))
+        brief.snapshot["info_docx_abs"] = str(info_docx_path)
     logger.info("合规风险评级: {} (score={}, findings={} 条)",
                 risk.level, risk.score, len(risk.findings))
 
-    # 8. 渲染
-    md = render_markdown(brief, snapshot=brief.snapshot)
-    logger.info("Markdown 渲染: {} 字符 → data/briefs/brief_{}.md", len(md), brief.date)
-
-    # 9. 发送
+    # 8. 发送
     if push:
-        sent = send_brief(brief)
+        attachment = info_docx_path if info_mode == "info" else None
+        if info_mode == "info":
+            # info 模式: 邮件正文渲染 (markdown 化的简短摘要) + 挂附件
+            # 这里复用 renderer (Brief 现在 intent_tenders 字段是空的, 渲染会简洁)
+            md = render_markdown(brief, snapshot=brief.snapshot)
+            logger.info("Markdown 渲染: {} 字符 → data/briefs/brief_{}.md",
+                        len(md), brief.date)
+        else:
+            md = render_markdown(brief, snapshot=brief.snapshot)
+            logger.info("Markdown 渲染: {} 字符 → data/briefs/brief_{}.md",
+                        len(md), brief.date)
+
+        # info 模式: 邮件正文只写"见附件", 完整内容都在 docx 里
+        sent = send_brief(
+            brief,
+            attachment_path=attachment,
+            include_body=(info_mode != "info"),
+        )
         record_run(_collect_sent_urls(brief), _collect_sent_titles(brief))
-        logger.info("去重状态已记录: {} 条 URL, 收件人 {} 人",
-                    len(_collect_sent_urls(brief)), len(sent.get("recipients", [])))
+        logger.info(
+            "邮件发送完成: 收件人 {} 人, 附件={}",
+            len(sent.get("recipients", [])),
+            attachment.name if attachment else "无",
+        )
+        logger.info("去重状态已记录: {} 条 URL", len(_collect_sent_urls(brief)))
     logger.info("任务完成")
     return brief
 

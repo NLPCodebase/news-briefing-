@@ -128,13 +128,36 @@ class PlapCollector(BaseCollector):
         *,
         recorder: AccessAuditRecorder | None = None,
     ) -> list[NewsItem]:
+        """采集全量 plap 数据。
+
+        0.5.x 起改为 while + total 驱动:
+          - 优先用服务端返回的 total 字段判断是否到底
+          - 空页立即停 (兜底)
+          - max_pages 作为硬上限 (防死循环, 当前默认 200)
+        """
         items: list[NewsItem] = []
+        expected_total: int | None = None
+        page_no = 1
         async with httpx.AsyncClient(timeout=20.0) as client:
-            for p in range(1, self.max_pages + 1):
-                page_items = await self._fetch_page(client, p, recorder=recorder)
-                log.info("[%s] 第 %d 页命中 %d 条", self.name, p, len(page_items))
+            while page_no <= self.max_pages:
+                page_items, total = await self._fetch_page(
+                    client, page_no, recorder=recorder
+                )
+                # 第一次见到 total 时记录下来 (作为终止依据)
+                if expected_total is None and total is not None:
+                    expected_total = total
+                log.info(
+                    "[%s] 第 %d 页命中 %d 条, 累计 %d / total=%s",
+                    self.name, page_no, len(page_items), len(items), total,
+                )
                 items.extend(page_items)
-                if p < self.max_pages and self.sleep > 0:
+                # 终止条件: 空页 或 已覆盖 total
+                if not page_items:
+                    break
+                if expected_total is not None and len(items) >= expected_total:
+                    break
+                page_no += 1
+                if page_no <= self.max_pages and self.sleep > 0:
                     await asyncio.sleep(self.sleep)
         # 按 URL 去重
         seen: set[str] = set()
@@ -144,7 +167,10 @@ class PlapCollector(BaseCollector):
                 continue
             seen.add(it.url)
             unique.append(it)
-        log.info("[%s] 全量命中 %d 条,去重后 %d 条", self.name, len(items), len(unique))
+        log.info(
+            "[%s] 全量命中 %d 条,去重后 %d 条 (expected_total=%s, max_pages=%d)",
+            self.name, len(items), len(unique), expected_total, self.max_pages,
+        )
         return unique
 
     async def _fetch_page(
@@ -153,7 +179,12 @@ class PlapCollector(BaseCollector):
         page_no: int,
         *,
         recorder: AccessAuditRecorder | None = None,
-    ) -> list[NewsItem]:
+    ) -> tuple[list[NewsItem], int | None]:
+        """单页采集, 返回 (items, total)。
+
+        total 来自 payload.get("total"), 用于上层 while 循环判断是否已覆盖全量。
+        任何异常/解析失败都返回 ([], None), 由上层 while 用 "空页" 终止。
+        """
         nsssjss = _make_nsssjss()
         params = {
             "siteId": self.site_id,
@@ -200,7 +231,7 @@ class PlapCollector(BaseCollector):
             if recorder is not None:
                 recorder.record(ev)
             log.warning("[%s] 第 %d 页请求失败: %s", self.name, page_no, e)
-            return []
+            return [], None
 
         ev.status_code = r.status_code
         ev.bytes_received = len(r.content)
@@ -210,22 +241,27 @@ class PlapCollector(BaseCollector):
 
         if r.status_code != 200:
             log.warning("[%s] 第 %d 页 HTTP %d", self.name, page_no, r.status_code)
-            return []
+            return [], None
         try:
             payload = r.json()
         except Exception as e:  # noqa: BLE001
             log.warning("[%s] 第 %d 页 JSON 解析失败: %s", self.name, page_no, e)
-            return []
+            return [], None
 
         data = payload.get("data") or []
+        total_raw = payload.get("total")
+        try:
+            total = int(total_raw) if total_raw is not None else None
+        except (TypeError, ValueError):
+            total = None
         log.info(
             "[%s] 第 %d 页 total=%s, code=%s",
             self.name,
             page_no,
-            payload.get("total"),
+            total,
             payload.get("code"),
         )
-        return [self._parse_item(it) for it in data if it.get("title")]
+        return [self._parse_item(it) for it in data if it.get("title")], total
 
     def _parse_item(self, raw: dict) -> NewsItem:
         title = (raw.get("title") or "").strip()

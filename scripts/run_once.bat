@@ -15,5 +15,5 @@ REM      failures are visible (schtasks last-result 1 used to
 REM      give no hint about the actual error).
 REM ============================================================
 chcp 65001 >nul
-cd /d C:\Users\86528\news-briefing
-"C:\Users\86528\news-briefing\.venv\Scripts\python.exe" -m briefing run-once 1>>logs\_schtask_run.log 2>&1
+cd /d D:\Code\news-briefing
+"D:\Code\news-briefing\.venv\Scripts\python.exe" -m briefing run-once 1>>logs\_schtask_run.log 2>&1

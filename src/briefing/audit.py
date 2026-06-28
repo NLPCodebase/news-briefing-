@@ -123,7 +123,8 @@ class AccessAuditRecorder:
     EVENTS_PATH = AUDIT_DIR / "access_events.jsonl"
 
     def __init__(self, run_id: str | None = None) -> None:
-        self.run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        # run_id 用本地时间 (北京时间), 文件名直观; started_at 仍用 UTC, 便于跨时区比较
+        self.run_id = run_id or datetime.now().strftime("%Y%m%d_%H%M%S")
         self.started_at = datetime.now(timezone.utc)
         self.finished_at: datetime | None = None
         self.events: list[AccessEvent] = []
@@ -261,7 +262,7 @@ class AccessAuditRecorder:
         out = TrendReport(has_history=True)
         if yesterday_evs:
             ystats = _aggregate_historical(yesterday_evs)
-            out.overall.append(_make_delta("昨日同时段", cur_total, ystats))
+            out.overall.append(_make_delta("昨日同时段", cur_total, ystats["ALL"]))
             for src, cur in current_by_source.items():
                 hist_src = ystats.get(src)
                 if hist_src:
@@ -269,7 +270,7 @@ class AccessAuditRecorder:
                     out.per_source.setdefault(src, []).append(delta)
         if last_week_evs:
             lstats = _aggregate_historical(last_week_evs)
-            out.overall.append(_make_delta("上周同日", cur_total, lstats))
+            out.overall.append(_make_delta("上周同日", cur_total, lstats["ALL"]))
             for src, cur in current_by_source.items():
                 hist_src = lstats.get(src)
                 if hist_src:
@@ -385,10 +386,12 @@ class AccessAuditRecorder:
 # 历史聚合工具
 # =============================================================================
 def _aggregate_historical(evs: list[AccessEvent]) -> dict[str, SourceStats]:
-    """把一组历史 events 按 source 聚合成 SourceStats。"""
+    """把一组历史 events 按 source 聚合成 SourceStats (含 'ALL' 全量)。"""
     rec = AccessAuditRecorder(run_id="__history__")
     rec.events = list(evs)
-    return rec.stats_by_source()
+    by_source = rec.stats_by_source()
+    by_source["ALL"] = rec.total_stats()
+    return by_source
 
 
 def _make_delta(label: str, cur: SourceStats, hist: SourceStats) -> TrendDelta:
@@ -436,15 +439,29 @@ def _fmt_delta(value: float, unit: str = "") -> str:
     return f"± 0{unit}"
 
 
-def _set_cell_text(cell, text: str, bold: bool = False, size: int = 10) -> None:
-    """python-docx 单元格写入中文 (避免 run 切片乱序)。"""
+def _set_cell_text(cell, text: str, bold: bool = False, size: int = 12) -> None:
+    """python-docx 单元格写入中文 (避免 run 切片乱序)。
+
+    默认 12pt (小四) + 宋体; size 参数只接受 9/10/11/12 这几个固定档,
+    实际上现在表内也全部走 12pt 以匹配正文字体。
+    """
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
     cell.text = ""
     p = cell.paragraphs[0]
     run = p.add_run(text)
-    run.font.size = run.font.size  # noqa: PLW0127 (noop)
-    from docx.shared import Pt
     run.font.size = Pt(size)
     run.bold = bold
+    run.font.name = "SimSun"
+    run._element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+    run._element.rPr.rFonts.set(qn("w:cs"), "SimSun")
+    run._element.rPr.rFonts.set(qn("w:hAnsi"), "SimSun")
+    # 1.5 倍行距 + 关掉"与下文相同段落"避免 Word 自动调
+    from docx.enum.text import WD_LINE_SPACING
+    p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
+    p.paragraph_format.space_before = Pt(0)
+    p.paragraph_format.space_after = Pt(0)
 
 
 def _add_table(doc, headers: list[str], rows: list[list[str]]) -> None:
@@ -452,11 +469,11 @@ def _add_table(doc, headers: list[str], rows: list[list[str]]) -> None:
     table.style = "Light Grid Accent 1"
     hdr = table.rows[0]
     for i, h in enumerate(headers):
-        _set_cell_text(hdr.cells[i], h, bold=True, size=10)
+        _set_cell_text(hdr.cells[i], h, bold=True, size=12)
     for r_idx, row in enumerate(rows, 1):
         cells = table.rows[r_idx].cells
         for i, v in enumerate(row):
-            _set_cell_text(cells[i], str(v), size=10)
+            _set_cell_text(cells[i], str(v), size=12)
 
 
 def to_docx(
@@ -475,17 +492,41 @@ def to_docx(
     from docx.enum.text import WD_ALIGN_PARAGRAPH
 
     if output is None:
-        output = AUDIT_DIR / f"access_audit_{brief.date}.docx"
+        # 默认按 run_id (YYYYMMDD_HHMMSS) 命名, 保证每次 run 独立一份
+        output = AUDIT_DIR / f"access_audit_{audit.run_id}.docx"
 
     doc = Document()
 
-    # ---------- 全局样式:中文默认 11pt ----------
-    style = doc.styles["Normal"]
-    style.font.name = "Microsoft YaHei"
-    style.font.size = Pt(11)
-    # 中文字体 fallback
+    # ---------- 全局样式:宋体 / 小四(12pt) / 1.5 倍行距 ----------
+    from docx.enum.text import WD_LINE_SPACING
     from docx.oxml.ns import qn
-    style.element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
+
+    body_font = "SimSun"   # 宋体
+    body_size = Pt(12)     # 小四
+
+    style = doc.styles["Normal"]
+    style.font.name = body_font
+    style.font.size = body_size
+    # 中文字体 (eastAsia) 也设宋体,避免中文 fallback 到 YaHei
+    style.element.rPr.rFonts.set(qn("w:eastAsia"), body_font)
+    style.element.rPr.rFonts.set(qn("w:cs"), body_font)
+    style.element.rPr.rFonts.set(qn("w:hAnsi"), body_font)
+    # 1.5 倍行距
+    pf = style.paragraph_format
+    pf.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
+
+    # 标题样式:同样宋体 / 小四,加粗由 heading 样式自带
+    for hname in ("Heading 1", "Heading 2", "Heading 3", "Heading 4", "Title"):
+        try:
+            hs = doc.styles[hname]
+            hs.font.name = body_font
+            hs.font.size = body_size
+            hs.element.rPr.rFonts.set(qn("w:eastAsia"), body_font)
+            hs.element.rPr.rFonts.set(qn("w:cs"), body_font)
+            hs.element.rPr.rFonts.set(qn("w:hAnsi"), body_font)
+            hs.paragraph_format.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
+        except KeyError:
+            pass
 
     stats = rec.stats_by_source()
     total = rec.total_stats()
@@ -502,6 +543,11 @@ def to_docx(
     sub_run = sub.add_run(f"日期: {brief.date}  ·  生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     sub_run.font.size = Pt(12)
     sub_run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
+    from docx.oxml.ns import qn
+    sub_run.font.name = "SimSun"
+    sub_run._element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+    from docx.enum.text import WD_LINE_SPACING
+    sub.paragraph_format.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
 
     doc.add_paragraph("_" * 80)
 
@@ -673,6 +719,9 @@ def to_docx(
     fr = foot.add_run("仅整合公开信息, 仅供决策参考 · 七〇六所市场情报组 · 接入审计自动化生成")
     fr.font.size = Pt(9)
     fr.font.color.rgb = RGBColor(0x99, 0x99, 0x99)
+    fr.font.name = "SimSun"
+    fr._element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+    foot.paragraph_format.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
 
     output.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output))
@@ -687,31 +736,53 @@ def _brief_to_markdown_for_docx(brief: Brief) -> str:
 
 
 def _render_markdown_into_doc(doc, md_text: str) -> None:
-    """极简 Markdown → Word 段落渲染 (只识别 # / ## / ### 和列表项, 够用)。"""
+    """极简 Markdown → Word 段落渲染 (只识别 # / ## / ### 和列表项, 够用)。
+
+    所有正文段落:宋体 / 小四 / 1.5 行距,与全局 Normal 一致。
+    """
+    from docx.enum.text import WD_LINE_SPACING
+    from docx.oxml.ns import qn
     from docx.shared import Pt, RGBColor
+
+    def _apply_body_font(p) -> None:
+        p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
+        for r in p.runs:
+            r.font.name = "SimSun"
+            r.font.size = Pt(12)
+            r._element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+            r._element.rPr.rFonts.set(qn("w:cs"), "SimSun")
+            r._element.rPr.rFonts.set(qn("w:hAnsi"), "SimSun")
 
     for line in md_text.splitlines():
         s = line.rstrip()
         if s.startswith("### "):
-            doc.add_heading(s[4:].strip(), level=3)
+            h = doc.add_heading(s[4:].strip(), level=3)
         elif s.startswith("## "):
-            doc.add_heading(s[3:].strip(), level=2)
+            h = doc.add_heading(s[3:].strip(), level=2)
         elif s.startswith("# "):
-            doc.add_heading(s[2:].strip(), level=1)
+            h = doc.add_heading(s[2:].strip(), level=1)
         elif s.startswith(("- ", "* ")):
             p = doc.add_paragraph(style="List Bullet")
             p.add_run(s[2:].strip())
+            _apply_body_font(p)
+            continue
         elif s.startswith("> "):
             p = doc.add_paragraph()
             run = p.add_run(s[2:].strip())
             run.italic = True
             run.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+            _apply_body_font(p)
+            continue
         elif s.startswith("---"):
             doc.add_paragraph("_" * 40)
+            continue
         elif s.strip() == "":
             doc.add_paragraph()
+            continue
         else:
-            doc.add_paragraph(s)
+            p = doc.add_paragraph(s)
+            _apply_body_font(p)
+            continue
 
 
 __all__ = [

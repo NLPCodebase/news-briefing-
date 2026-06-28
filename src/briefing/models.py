@@ -86,6 +86,54 @@ class CompetitorBlock(BaseModel):
     gold_mine: str = ""     # 2-3 句商机判断
 
 
+# =============================================================================
+# 信息收集模板数据模型 (0.5.x 新增)
+# =============================================================================
+class IntentTenderItem(BaseModel):
+    """Table 0 单条: 招标动态·意向公告。"""
+
+    sector: str                       # 板块: 数据与信息系统 / 网络安全 / 软件测评 / 计算机
+    keywords: str = ""                # 命中该板块的核心关键词 (用"、"分隔)
+    project_name: str                 # 项目名称
+    requirement: str = ""             # ≤100 字需求概括 (Table 0 C4 列)
+    budget: str = ""                  # 预算金额 (Table 0 C5 列)
+    publish_date: str = ""            # 预计采购时间 / 发布日期 (Table 0 C6 列)
+    source_platform: str = ""         # 信息来源平台 (Table 0 C7 列)
+    url: str = ""                     # 来源 URL (enrich 阶段访问此 URL 补全 budget)
+
+
+class PurchaseTenderItem(BaseModel):
+    """Table 1 单条: 招标动态·采购公告。"""
+
+    sector: str                       # 板块
+    keywords: str = ""
+    project_name: str
+    summary: str = ""                 # ≤100 字项目概况 (Table 1 C4 列)
+    max_price: str = ""               # 最高限价 (Table 1 C5 列)
+    source_platform: str = ""         # 信息来源平台 (Table 1 C6 列)
+    remark: str = ""                  # 备注 (Table 1 C7 列, 模板原本无表头, 已补 "备注")
+    url: str = ""                     # 来源 URL (enrich 阶段访问此 URL 补全 max_price)
+
+
+class CompetitorProcurement(BaseModel):
+    """Table 2 单条: 主要竞争对手采购动态。"""
+
+    group: str                        # 所属集团
+    unit: str                         # 单位名称
+    market: str = ""                  # 市场动态 (Table 2 C3 列)
+    product: str = ""                 # 产品动态 (Table 2 C4 列)
+    tech: str = ""                    # 技术动态 (Table 2 C5 列)
+    sensitive_event: str = ""         # 敏感事件 (Table 2 C6 列, 查军采网-监督管理)
+    source_platform: str = ""         # 信息来源平台 (Table 2 C7 列)
+
+
+class OmittedCount(BaseModel):
+    """被 100 条硬上限截掉的条目计数。"""
+
+    intent_omitted: int = 0
+    purchase_omitted: int = 0
+
+
 class Brief(BaseModel):
     """Claude 生成的结构化商机日报。
 
@@ -115,3 +163,9 @@ class Brief(BaseModel):
     weekly_competitors: Optional[list[CompetitorBlock]] = None
     weekly_tenders_by_domain: Optional[dict[str, list[TenderItem]]] = None
     weekly_themes: Optional[list[str]] = None
+
+    # ===== 0.5.x: 信息收集模板字段 (Table 0/1/2) =====
+    intent_tenders: list[IntentTenderItem] = Field(default_factory=list)
+    purchase_tenders: list[PurchaseTenderItem] = Field(default_factory=list)
+    competitor_procurement: list[CompetitorProcurement] = Field(default_factory=list)
+    omitted_count: OmittedCount = Field(default_factory=OmittedCount)

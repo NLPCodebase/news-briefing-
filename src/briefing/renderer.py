@@ -173,38 +173,16 @@ HTML_TEMPLATE = Template("""<!DOCTYPE html>
 
 {# ===== 第二段: 近一周重要 (可选) ===== #}
 {% if brief.weekly_summary %}
-<h2 class="weekly">📊 近一周重要 · {{ brief.week_range }}</h2>
+<h2 class="weekly">📊 近一周重要招标 · {{ brief.week_range }}</h2>
 <div class="weekly-meta">
   📦 数据基础: 累积库 {{ snapshot.archive_total or '?' }} 条 · 预筛后 {{ snapshot.recent_count }} 条重要候选
   {% if snapshot.weekly_window_days %}· 覆盖近 {{ snapshot.weekly_window_days }} 天{% endif %}
 </div>
 
-<h3 class="weekly">本周要点</h3>
+<h3 class="weekly">本周招标要点</h3>
 <ul>
 {% for s in brief.weekly_summary %}<li>{{ s }}</li>{% endfor %}
 </ul>
-
-{% if brief.weekly_competitors %}
-<h3 class="weekly">竞品一周动态</h3>
-{% for comp in brief.weekly_competitors %}
-<div class="competitor-card weekly">
-  <h3>{{ comp.name }}</h3>
-  {% if comp.signals %}
-  {% for sig in comp.signals %}
-  <div class="signal">
-    {% if sig.signal_type %}<span class="signal-type">{{ sig.signal_type }}</span>{% endif %}
-    <a href="{{ sig.url }}">{{ sig.title }}</a>
-    {% if sig.published %}<span class="signal-date">· {{ sig.published }}</span>{% endif %}
-    <div>{{ sig.summary }}</div>
-  </div>
-  {% endfor %}
-  {% endif %}
-  {% if comp.gold_mine %}
-  <div class="gold-mine weekly"><strong>🪙 一周洞察:</strong>{{ comp.gold_mine }}</div>
-  {% endif %}
-</div>
-{% endfor %}
-{% endif %}
 
 {% if brief.weekly_tenders_by_domain %}
 <h3 class="weekly">一周重要招标(按领域)</h3>
@@ -227,13 +205,13 @@ HTML_TEMPLATE = Template("""<!DOCTYPE html>
 {% endif %}
 
 {% if brief.weekly_themes %}
-<h3 class="weekly">主题/趋势</h3>
+<h3 class="weekly">招标主题/趋势</h3>
 <div>
 {% for t in brief.weekly_themes %}<span class="theme">{{ t }}</span>{% endfor %}
 </div>
 {% endif %}
 {% else %}
-<div class="empty" style="margin-top:24px">📊 近一周重要: 本周暂无新增趋势观察(累积库为空或数据不足)</div>
+<div class="empty" style="margin-top:24px">📊 近一周重要招标: 本周暂无新增招标趋势观察(累积库为空或数据不足)</div>
 {% endif %}
 
 <div class="footer">
@@ -355,37 +333,17 @@ def render_markdown(brief: Brief, snapshot: dict | None = None) -> str:
         lines.append("> 今日无可执行建议")
         lines.append("")
 
-    # ===== 第二段: 近一周重要 =====
+    # ===== 第二段: 近一周重要招标 =====
     if brief.weekly_summary:
         lines.append("---")
         lines.append("")
-        lines.append(f"## 📊 近一周重要 · {brief.week_range}")
+        lines.append(f"## 📊 近一周重要招标 · {brief.week_range}")
         lines.append("")
 
-        lines.append("### 本周要点")
+        lines.append("### 本周招标要点")
         for s in brief.weekly_summary:
             lines.append(f"- {s}")
         lines.append("")
-
-        if brief.weekly_competitors:
-            lines.append("### 竞品一周动态")
-            for comp in brief.weekly_competitors:
-                if not comp.signals:
-                    continue
-                lines.append(f"#### {comp.name}")
-                for sig in comp.signals:
-                    meta_bits = []
-                    if sig.signal_type:
-                        meta_bits.append(f"`{sig.signal_type}`")
-                    if sig.published:
-                        meta_bits.append(sig.published)
-                    meta = " · ".join(meta_bits)
-                    meta_str = f" · {meta}" if meta else ""
-                    lines.append(f"- **[{sig.title}]({sig.url})**{meta_str}")
-                    lines.append(f"  {sig.summary}")
-                if comp.gold_mine:
-                    lines.append(f"  > 🪙 **一周洞察:** {comp.gold_mine}")
-                lines.append("")
 
         if brief.weekly_tenders_by_domain:
             lines.append("### 一周重要招标(按领域)")
@@ -410,14 +368,14 @@ def render_markdown(brief: Brief, snapshot: dict | None = None) -> str:
                 lines.append("")
 
         if brief.weekly_themes:
-            lines.append("### 主题/趋势")
+            lines.append("### 招标主题/趋势")
             for t in brief.weekly_themes:
                 lines.append(f"- {t}")
             lines.append("")
     else:
         lines.append("---")
         lines.append("")
-        lines.append("> 📊 近一周重要: 本周暂无新增趋势观察(累积库为空或数据不足)")
+        lines.append("> 📊 近一周重要招标: 本周暂无新增招标趋势观察(累积库为空或数据不足)")
         lines.append("")
 
     lines.append("---")
@@ -497,28 +455,15 @@ def render_text(brief: Brief) -> str:
                 lines.append(f"    → {a.rationale}")
         lines.append("")
 
-    # ===== 第二段 =====
+    # ===== 第二段: 近一周重要招标 =====
     if brief.weekly_summary:
         lines.append("=" * 40)
-        lines.append(f"📊 近一周重要 · {brief.week_range}")
+        lines.append(f"📊 近一周重要招标 · {brief.week_range}")
         lines.append("")
-        lines.append("【本周要点】")
+        lines.append("【本周招标要点】")
         for s in brief.weekly_summary:
             lines.append(f"  - {s}")
         lines.append("")
-
-        if brief.weekly_competitors:
-            lines.append("【竞品一周动态】")
-            for comp in brief.weekly_competitors:
-                if not comp.signals:
-                    continue
-                lines.append(f"  ▸ {comp.name}")
-                for sig in comp.signals:
-                    lines.append(f"    · [{sig.signal_type or '信号'}] {sig.title}")
-                    lines.append(f"      {sig.url}")
-                if comp.gold_mine:
-                    lines.append(f"    🪙 {comp.gold_mine}")
-                lines.append("")
 
         if brief.weekly_tenders_by_domain:
             lines.append("【一周重要招标(按领域)】")
@@ -533,7 +478,7 @@ def render_text(brief: Brief) -> str:
                 lines.append("")
 
         if brief.weekly_themes:
-            lines.append("【主题/趋势】")
+            lines.append("【招标主题/趋势】")
             for t in brief.weekly_themes:
                 lines.append(f"  - {t}")
             lines.append("")

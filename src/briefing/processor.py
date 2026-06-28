@@ -1,13 +1,15 @@
 """调用 Claude 处理原始条目,输出结构化市场商机日报 JSON。
 
 入口:
-    process_today_only(raw_items)   单段(只 today),回退路径
-    process_dual(today, weekly)     两段(today + weekly),主路径
+    process_today_only(raw_items)   单段(只 today),回退路径 (旧邮件商机日报)
+    process_dual(today, weekly)     两段(today + weekly),主路径 (旧邮件商机日报)
+    process_info(today, weekly, profile)  0.5.x 新增: 信息收集 3 张表
 
 复用既有基础设施:
   - _extract_json / _repair_inner_quotes  容错中文嵌套引号
   - _call_anthropic / _call_claude_cli     两路 Claude 调用
-  - prompts/market_brief.md                prompt 模板 (两段输入)
+  - prompts/market_brief.md                prompt 模板 (旧两段输入)
+  - prompts/info_collection.md             0.5.x 新 prompt 模板 (信息收集 3 表)
 """
 from __future__ import annotations
 
@@ -23,8 +25,12 @@ from .models import (
     ActionItem,
     Brief,
     CompetitorBlock,
+    CompetitorProcurement,
     CompetitorSignal,
+    IntentTenderItem,
     NewsItem,
+    OmittedCount,
+    PurchaseTenderItem,
     TenderItem,
 )
 from .utils import _norm, _shingles, jaccard, today_str
@@ -33,16 +39,40 @@ log = logging.getLogger("briefing.processor")
 
 PROMPTS_DIR_NAME = "prompts"
 PROMPT_FILE = "market_brief.md"
+PROMPT_INFO_FILE = "info_collection.md"   # 0.5.x 新增
 
 DOMAINS = ["计算机", "大数据", "网络安全", "软件测评"]
 
-# weekly 段挑选时给"近期/重要信号"加分的关键词
+# weekly 段挑选时给"近期/重要招标"加分的关键词
+# 0.4.x: weekly 段只关心招标, 删除了原"战略/资质/合作/揭牌/获奖/认证"
+#        等竞品向关键词
 _WEEKLY_KEYWORDS = (
-    "新签", "中标", "战略", "资质", "合作", "发布", "签约", "揭牌", "获奖",
-    "认证", "通过", "立项", "入围", "启动", "揭幕",
+    "中标", "招标", "采购", "公告", "比选", "竞价", "磋商", "询价",
+    "预算", "截止", "报名", "资质要求", "项目编号",
 )
 _WEEKLY_MAX_N = 120
 _WEEKLY_TODAY_JACCARD = 0.7    # 与 today 标题相似度超过此阈值的降权
+
+# 0.5.x: Table 0/1 排除关键词 — 用户要求:
+#   "不要把结果公示放进去" — Table 0 (采购意向) 和 Table 1 (采购公告)
+#   只保留待投标/待应标的项目, 排除已结束/已变更的公示。
+_EXCLUDE_TENDER_KEYWORDS = (
+    "中标公示", "中标公告", "结果公示", "成交公示", "成交公告",
+    "中选公示", "中选公告", "成交结果",
+    "变更公告", "更正公告", "废标公告", "流标公告", "终止公告",
+    "合同公示", "合同公告", "终止公示",
+)
+_COMPETITOR_UNIT_KEYS = (
+    # 竞品单位简称, 用于在 plap 中标公告里反查竞品中标
+    "15所", "电科15", "中电15",
+    "28所", "电科28", "中电28", "莱斯",
+    "空天院", "空天信息", "中科院空天",
+)
+
+# 0.5.x: 信息收集模板字段硬上限
+_MAX_INTENT = 100
+_MAX_PURCHASE = 100
+_SUMMARY_MAX_LEN = 100
 
 
 # =============================================================================
@@ -378,17 +408,14 @@ def _build_actions(raw: list[dict[str, Any]]) -> list[ActionItem]:
 
 
 def _drop_weekly_dupes(
-    weekly_blocks: list[CompetitorBlock] | None,
     weekly_tenders: dict[str, list[TenderItem]] | None,
     today_urls: set[str],
 ) -> None:
-    """post-process: 从 weekly 段里过滤掉 url 在 today_urls 里的条目 (就地修改)。
+    """post-process: 从 weekly 招标段里过滤掉 url 在 today_urls 里的条目 (就地修改)。
 
+    0.4.x 起 weekly 段不再包含竞品信号, 这里只看招标。
     不信任 Claude, 重复 URL 不会出现在同一份简报里。
     """
-    if weekly_blocks:
-        for block in weekly_blocks:
-            block.signals = [s for s in block.signals if s.url and s.url not in today_urls]
     if weekly_tenders:
         for d in list(weekly_tenders.keys()):
             weekly_tenders[d] = [t for t in weekly_tenders[d] if t.url and t.url not in today_urls]
@@ -457,22 +484,21 @@ async def process_dual(
         "today_actions": _build_actions(data.get("actions", [])),
     })
 
-    # weekly 段 (可选)
+    # weekly 段 (可选) — 0.4.x 起只包含招标信息, 不再包含 weekly_competitors
     weekly_summary = _clean_list(data.get("weekly_summary"))
-    weekly_competitors = _build_competitors(data.get("weekly_competitors", [])) or None
     weekly_tenders = _build_tenders(data.get("weekly_tenders_by_domain", {}))
     if not any(weekly_tenders.values()):
         weekly_tenders = None
     weekly_themes = _clean_list(data.get("weekly_themes"))
 
-    # 冷启动: weekly_* 全 None 时 weekly_summary 也置 None
-    if weekly_competitors is None and weekly_tenders is None and not weekly_themes:
+    # 冷启动: weekly_tenders 与 weekly_themes 都为空时 weekly_summary 也置 None
+    if weekly_tenders is None and not weekly_themes:
         weekly_summary = None
         weekly_themes = None
 
-    # post-process: weekly url 去重 today url
+    # post-process: weekly url 去重 today url (只看招标, 竞品已不在 weekly 段)
     today_urls = _collect_today_urls(today)
-    _drop_weekly_dupes(weekly_competitors, weekly_tenders, today_urls)
+    _drop_weekly_dupes(weekly_tenders, today_urls)
 
     # week_range
     from datetime import date, timedelta
@@ -483,7 +509,6 @@ async def process_dual(
     brief = today.model_copy(deep=True)
     brief.week_range = week_range
     brief.weekly_summary = weekly_summary
-    brief.weekly_competitors = weekly_competitors
     brief.weekly_tenders_by_domain = weekly_tenders
     brief.weekly_themes = weekly_themes
     return brief
@@ -497,6 +522,391 @@ def _clean_list(raw: Any) -> list[str] | None:
         return None
     out = [str(x).strip() for x in raw if str(x).strip()]
     return out or None
+
+
+# =============================================================================
+# 0.5.x: 信息收集 (3 张表) 处理入口
+# =============================================================================
+def _load_info_prompt_template() -> str:
+    from .config import PROMPTS_DIR
+    return (PROMPTS_DIR / PROMPT_INFO_FILE).read_text(encoding="utf-8")
+
+
+def _build_user_prompt_info(
+    today_items: list[NewsItem],
+    recent_items: list[NewsItem],
+    recent_window_days: int = 7,
+    competitor_items: list[NewsItem] | None = None,
+    competitor_window_days: int = 14,
+    competitor_wins: list[NewsItem] | None = None,
+) -> str:
+    """信息收集 3 张表 prompt。
+
+    today_items:     今天 published 的 (含无 published 但 collected_at 在今天的)
+    recent_items:    过去 N 天但不是今天的招标上下文 (默认 7 天, 进 Table 0/1)
+    competitor_items: 过去 competitor_window_days 天的竞品动态
+                      (默认 14 天, 独立窗口, 喂 Table 2 用)
+    competitor_wins: 从 today+recent 中筛出的"竞品中标/成交"线索,
+                     给 Claude 写到 Table 2 对应单位的 market 字段
+    """
+    profile = load_user_profile()
+    ignore = profile.get("ignore_keywords", [])
+    template = _load_info_prompt_template()
+
+    # 竞争对手清单
+    competitor_procurement_cfg = (
+        profile.get("focus", {}).get("客户对手", {}) or {}
+    ).get("competitor_procurement", [])
+    if competitor_procurement_cfg:
+        competitor_lines = [
+            f"{i+1}. {c['group']} / {c['unit']}"
+            for i, c in enumerate(competitor_procurement_cfg)
+        ]
+        competitor_list = "\n".join(competitor_lines)
+    else:
+        competitor_list = "1. 中国电子 / 电子15所\n2. 中国电科 / 电科28所\n3. 中国科学院 / 空天信息创新研究院"
+
+    sort_key = lambda x: x.published or datetime.min.replace(tzinfo=timezone.utc)
+    today_sorted = sorted(today_items, key=sort_key, reverse=True)
+    recent_sorted = sorted(recent_items, key=sort_key, reverse=True)
+    competitor_sorted = sorted(
+        competitor_items or [], key=sort_key, reverse=True,
+    )
+    wins_sorted = sorted(competitor_wins or [], key=sort_key, reverse=True)
+
+    return (
+        template
+        .replace("{user_profile}", json.dumps(profile, ensure_ascii=False))
+        .replace("{ignore_keywords}", "、".join(ignore))
+        .replace("{competitor_list}", competitor_list)
+        .replace("{today_count}", str(len(today_sorted)))
+        .replace("{recent_count}", str(len(recent_sorted)))
+        .replace("{recent_window_days}", str(recent_window_days))
+        .replace("{competitor_count}", str(len(competitor_sorted)))
+        .replace("{competitor_window_days}", str(competitor_window_days))
+        .replace("{competitor_wins_count}", str(len(wins_sorted)))
+        .replace("{raw_today}", _dump_items(today_sorted))
+        .replace("{raw_recent}", _dump_items(recent_sorted))
+        .replace("{raw_competitors}", _dump_items(competitor_sorted))
+        .replace("{raw_competitor_wins}", _dump_items(wins_sorted))
+    )
+
+
+def _build_intent_tenders(
+    raw: list[dict[str, Any]],
+    url_lookup: dict[str, str] | None = None,
+) -> list[IntentTenderItem]:
+    """组装 Table 0 数据, 严格 ≤ 100 字截断, 整体 ≤ 100 条。
+
+    url_lookup: title -> url 反查表 (process_info 用 today/recent NewsItem 构建)
+        Claude 不输出 URL, 我们通过 project_name 在源 NewsItem 里反查填入 url,
+        给下游 enrich 阶段用 (访问公告页抽预算/限价)。
+    """
+    items: list[IntentTenderItem] = []
+    for t in raw or []:
+        project_name = str(t.get("project_name", "")).strip()
+        if not project_name:
+            continue
+        items.append(IntentTenderItem(
+            sector=str(t.get("sector", "")).strip(),
+            keywords=str(t.get("keywords", "")).strip(),
+            project_name=project_name,
+            requirement=_truncate(str(t.get("requirement", "")).strip(), _SUMMARY_MAX_LEN),
+            budget=str(t.get("budget", "")).strip(),
+            publish_date=str(t.get("publish_date", "")).strip(),
+            source_platform=str(t.get("source_platform", "")).strip(),
+            url=_lookup_url(project_name, url_lookup),
+        ))
+    if len(items) > _MAX_INTENT:
+        items = items[:_MAX_INTENT]
+    return items
+
+
+def _build_purchase_tenders(
+    raw: list[dict[str, Any]],
+    url_lookup: dict[str, str] | None = None,
+) -> list[PurchaseTenderItem]:
+    """组装 Table 1 数据, 严格 ≤ 100 字截断, 整体 ≤ 100 条。
+
+    url_lookup: 同 _build_intent_tenders。
+    """
+    items: list[PurchaseTenderItem] = []
+    for t in raw or []:
+        project_name = str(t.get("project_name", "")).strip()
+        if not project_name:
+            continue
+        items.append(PurchaseTenderItem(
+            sector=str(t.get("sector", "")).strip(),
+            keywords=str(t.get("keywords", "")).strip(),
+            project_name=project_name,
+            summary=_truncate(str(t.get("summary", "")).strip(), _SUMMARY_MAX_LEN),
+            max_price=str(t.get("max_price", "")).strip(),
+            source_platform=str(t.get("source_platform", "")).strip(),
+            remark=str(t.get("remark", "")).strip(),
+            url=_lookup_url(project_name, url_lookup),
+        ))
+    if len(items) > _MAX_PURCHASE:
+        items = items[:_MAX_PURCHASE]
+    return items
+
+
+def _lookup_url(project_name: str, url_lookup: dict[str, str] | None) -> str:
+    """用 project_name 在 url_lookup 里反查 URL。
+
+    策略 (按优先级):
+      1. exact match (project_name == news title)
+      2. case-insensitive match
+      3. project_name 是 news title 的子串 (Claude 可能简化了标题)
+      4. news title 是 project_name 的子串 (Claude 可能扩展了标题)
+    """
+    if not url_lookup or not project_name:
+        return ""
+    # 1) exact
+    if project_name in url_lookup:
+        return url_lookup[project_name]
+    # 2) case-insensitive
+    pl = project_name.lower()
+    for title, url in url_lookup.items():
+        if title.lower() == pl:
+            return url
+    # 3/4) substring
+    for title, url in url_lookup.items():
+        tl = title.lower()
+        if pl in tl or tl in pl:
+            return url
+    return ""
+
+
+def _build_competitor_procurement(
+    raw: list[dict[str, Any]],
+    profile_cfg: list[dict[str, Any]],
+) -> list[CompetitorProcurement]:
+    """组装 Table 2 数据, 顺序严格 = profile_cfg, 缺失用"近期暂无公开动态"。
+
+    Claude 输出可能漏掉某家 → 用 profile_cfg 兜底, 自动补上。
+    """
+    out: list[CompetitorProcurement] = []
+    raw_by_unit = {str(c.get("unit", "")).strip(): c for c in (raw or [])}
+    for cfg in profile_cfg:
+        group = str(cfg.get("group", "")).strip()
+        unit = str(cfg.get("unit", "")).strip()
+        if not unit:
+            continue
+        c = raw_by_unit.get(unit, {})
+        out.append(CompetitorProcurement(
+            group=group,
+            unit=unit,
+            market=str(c.get("market", "")).strip() or "近期暂无公开动态",
+            product=str(c.get("product", "")).strip() or "近期暂无公开动态",
+            tech=str(c.get("tech", "")).strip() or "近期暂无公开动态",
+            sensitive_event=str(c.get("sensitive_event", "")).strip() or "无",
+            source_platform=str(c.get("source_platform", "")).strip() or group,
+        ))
+    return out
+
+
+def _truncate(text: str, max_len: int) -> str:
+    """字符串截断, 加省略号。"""
+    if not text:
+        return ""
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1].rstrip() + "…"
+
+
+async def process_info(
+    today_items: list[NewsItem],
+    recent_items: list[NewsItem] | None = None,
+    recent_window_days: int = 7,
+    competitor_items: list[NewsItem] | None = None,
+    competitor_window_days: int = 14,
+) -> Brief:
+    """0.5.x 主路径: 调 Claude 输出信息收集 3 张表的 Brief。
+
+    today_items:    今天抓到的全部 (累积库 today 段)
+    recent_items:   近一周 (累积库 recent 段, 仅作 Claude 上下文, 不进表格)
+    recent_window_days: 招标周窗口 (默认 7, 配 .env WEEKLY_WINDOW_DAYS)
+    competitor_items: 近 competitor_window_days 天的竞品动态 (默认 14 天)
+    competitor_window_days: 竞品窗口 (默认 14, 配 .env COMPETITOR_WINDOW_DAYS)
+
+    ★ 0.5.x: 喂 Claude 前先预筛, 避免 4000+ 条塞爆 token。
+       today 上限 200, recent 上限 100, 按"发布时间近 + 招标关键词"打分。
+    """
+    recent_items = recent_items or []
+    competitor_items = competitor_items or []
+    profile = load_user_profile()
+    competitor_cfg = (
+        profile.get("focus", {}).get("客户对手", {}) or {}
+    ).get("competitor_procurement", []) or [
+        {"group": "中国电子", "unit": "电子15所"},
+        {"group": "中国电科", "unit": "电科28所"},
+        {"group": "中国科学院", "unit": "空天信息创新研究院"},
+    ]
+
+    # ★ 预筛: 避免塞 4000+ 条爆 Claude token 上限 (200K)
+    # 1) 先按标题过滤掉"中标公示/结果公示/变更/废标"等用户要求排除的
+    today_filtered = _filter_excluded_tenders(today_items)
+    recent_filtered = _filter_excluded_tenders(recent_items)
+    log.info(
+        "Table 0/1 排除过滤: today %d → %d, recent %d → %d (中标/结果/变更/废标)",
+        len(today_items), len(today_filtered),
+        len(recent_items), len(recent_filtered),
+    )
+    # 2) 再按分数排序截前 N 条 (爬 token 上限)
+    today_titles = {it.title for it in today_filtered if it.title}
+    today_pre = _preselect_for_claude(today_filtered, max_n=200, recent_set=None)
+    recent_pre = _preselect_for_claude(
+        recent_filtered, max_n=100, recent_set=today_titles,
+    )
+    # 竞品窗口按时间倒序取前 50 条 (竞品通常一天 1-3 条, 14 天不会爆)
+    competitor_pre = competitor_items[:50]
+    # ★ 竞品中标线索: 从 today+recent (未排除前) 中找"中标/成交"+ 竞品名的条目
+    # 给 Claude 写到 Table 2 对应单位的 market 字段
+    competitor_wins = _find_competitor_wins(
+        today_items + recent_items, competitor_cfg,
+    )
+    log.info(
+        "process_info 预筛: today %d → %d, recent %d → %d, "
+        "competitor(%dd) %d → %d, 竞品中标线索 %d 条",
+        len(today_items), len(today_pre),
+        len(recent_items), len(recent_pre),
+        competitor_window_days, len(competitor_items), len(competitor_pre),
+        len(competitor_wins),
+    )
+
+    prompt = _build_user_prompt_info(
+        today_pre, recent_pre, recent_window_days,
+        competitor_items=competitor_pre,
+        competitor_window_days=competitor_window_days,
+        competitor_wins=competitor_wins,
+    )
+    data = await _call_claude(prompt)
+
+    # ★ 构建 url_lookup: Claude 输出不携带 URL, 这里用 project_name 反查源 NewsItem 填入
+    # 给下游 enrich 阶段访问公告页抽预算/限价用。
+    url_lookup: dict[str, str] = {}
+    for it in today_items + recent_items:
+        if it.title and it.url and it.title not in url_lookup:
+            url_lookup[it.title] = it.url
+
+    intent = _build_intent_tenders(data.get("intent_tenders", []), url_lookup)
+    purchase = _build_purchase_tenders(data.get("purchase_tenders", []), url_lookup)
+    competitors = _build_competitor_procurement(
+        data.get("competitor_procurement", []), competitor_cfg
+    )
+
+    omitted_raw = data.get("omitted_count", {}) or {}
+    omitted = OmittedCount(
+        intent_omitted=int(omitted_raw.get("intent_omitted", 0) or 0),
+        purchase_omitted=int(omitted_raw.get("purchase_omitted", 0) or 0),
+    )
+
+    return Brief(
+        date=data.get("date") or today_str(),
+        week_range="",
+        snapshot={},
+        intent_tenders=intent,
+        purchase_tenders=purchase,
+        competitor_procurement=competitors,
+        omitted_count=omitted,
+    )
+
+
+def _filter_excluded_tenders(items: list[NewsItem]) -> list[NewsItem]:
+    """排除中标公示/结果公示/变更/废标等"已结束"的招标条目。
+
+    用户要求 Table 0 (采购意向) 和 Table 1 (采购公告) 只保留"待投/待应标"
+    的项目, 不放结果公示/废标等已结束的项。
+
+    排除关键词 (_EXCLUDE_TENDER_KEYWORDS):
+        中标公示 中标公告 结果公示 成交公示 成交公告
+        变更公告 更正公告 废标公告 流标公告 终止公告
+        合同公示 合同公告 终止公示
+    """
+    kept: list[NewsItem] = []
+    for it in items:
+        title = it.title or ""
+        if any(kw in title for kw in _EXCLUDE_TENDER_KEYWORDS):
+            continue
+        kept.append(it)
+    return kept
+
+
+def _find_competitor_wins(
+    items: list[NewsItem],
+    competitor_cfg: list[dict[str, Any]],
+) -> list[NewsItem]:
+    """从 items (今天 + 周窗口) 中找"中标/成交"且 title 含竞品名的项。
+
+    给 Table 2 用 — 让 Claude 把竞品中标写到对应单位的 market 字段。
+    """
+    if not items or not competitor_cfg:
+        return []
+    # 竞品名集合 (group + unit 的简称)
+    keys: set[str] = set()
+    for c in competitor_cfg:
+        u = str(c.get("unit", "")).strip()
+        g = str(c.get("group", "")).strip()
+        for s in (u, g):
+            for piece in s.replace("/", " ").replace("(", " ").replace(")", " ").split():
+                if len(piece) >= 2:  # 过滤太短的无意义分词
+                    keys.add(piece)
+        # 加显式简称
+        keys.update(_COMPETITOR_UNIT_KEYS)
+
+    out: list[NewsItem] = []
+    for it in items:
+        title = it.title or ""
+        if not any(kw in title for kw in ("中标", "成交", "结果公示")):
+            continue
+        if any(k in title for k in keys):
+            out.append(it)
+    return out
+
+
+def _preselect_for_claude(
+    items: list[NewsItem],
+    max_n: int = 200,
+    recent_set: set[str] | None = None,
+) -> list[NewsItem]:
+    """按"发布时间近 + 招标关键词"打分, 截前 max_n 条喂 Claude。
+
+    recent_set: 若提供, 跳过标题在其中的条目 (避免 today/recent 重复)
+    """
+    if not items:
+        return []
+    if len(items) <= max_n:
+        return items
+
+    now = datetime.now(timezone.utc)
+    scored: list[tuple[int, float, NewsItem]] = []
+    for it in items:
+        if recent_set and it.title in recent_set:
+            continue
+        s = 0
+        if it.published:
+            age_h = (now - it.published).total_seconds() / 3600
+            if age_h < 24:
+                s += 5
+            elif age_h < 48:
+                s += 3
+            elif age_h < 72:
+                s += 1
+            elif age_h < 168:
+                s += 1
+        # 招标关键词加分 (复用 _WEEKLY_KEYWORDS)
+        for kw in _WEEKLY_KEYWORDS:
+            if kw in (it.title or ""):
+                s += 3
+                break
+        # 竞品官网 source 优先保留 (Table 2 数据源)
+        if it.category and it.category.startswith("competitor-"):
+            s += 2
+        ts = it.published.timestamp() if it.published else 0.0
+        scored.append((s, ts, it))
+
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return [it for _, _, it in scored[:max_n]]
 
 
 # 兼容旧 import 路径
