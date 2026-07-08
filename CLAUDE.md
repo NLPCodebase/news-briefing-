@@ -32,18 +32,33 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 
 | 项 | 值 |
 |---|---|
-| 版本 | **0.5.x** (信息收集 Word 模板化) |
+| 版本 | **0.6.x** (intent/purchase 3 天窗口 + 混合 enrich + Word 自适应 + 超链接) |
 | Python | >= 3.11 |
 | 主路径 | `INFO_MODE=info` (默认) → `process_info` → `fill_info_template` → 邮件附件 |
 | 回退路径 | `INFO_MODE=classic` → `process_dual` → 邮件正文 (markdown) |
 | Claude 模型 | `claude-sonnet-4-6` (经 Claude Code CLI 调用) |
+| enrich 模型 | `claude-sonnet-4-6` (Layer 2 LLM 抽取预算/限价, 同 CLI 通道) |
 | 邮件通道 | 163 SMTP_SSL (`smtp.163.com:465`), multipart/mixed, 挂 1 个 docx 附件 |
 | 模板 | `信息收集.docx` (项目根目录, 横向 A4, 3 张表) |
 | 累积库 | `data/archive/items.jsonl` (append-only, 事实库) |
 | 接入审计 | `data/audit/access_events.jsonl` + `access_audit_{run_id}.docx` (本地) |
 
-### 2.1 已完成的改造 (0.5.x)
+### 2.1 已完成的改造
 
+**0.6.x** (当前):
+- [x] **混合 enrich** (Layer 1 正则快/免费 + Layer 2 LLM 兜底, 含 cross-validate)
+- [x] **Table 0 / Table 1 候选池改 3 天窗口** (`INTENT_WINDOW_DAYS=3`, `PURCHASE_WINDOW_DAYS=3`)
+  防止"今天意向/采购稀疏导致 Word 表格 < 15 行"
+- [x] **Word 表格根据内容自动调整** (`tblLayout autofit` + `tblW pct=5000` + `trHeight atLeast`)
+- [x] **项目名称做超链接** (蓝色 0563C1 + 下划线, 跳转 plap 公告页)
+- [x] **plap 翻页收紧到 50 页** (单次 run 5-7 min, 拿 ~1000 条够 Claude 选 shortlist 200)
+- [x] **max_price 填充率优化** (D-11: 17/28 → 28/35)
+  - `_lookup_url` substring 双向匹配收紧为 length ratio 3.0x + SequenceMatcher 0.6 兜底
+  - enrich regex 扩展同义词: 最高限价/预算限价/最高投标限价/最高响应限价/最高报价限价
+- [x] **JSON 嵌套引号容错** (D-12: `_repair_inner_quotes` 改 lookahead 检测合法关闭引号)
+- [x] **生成 Word 后空价格诊断 + 自动修复** (D-13: `diagnose_and_repair` 扫 Table 0/1 空 budget/max_price 行, 分类根因 lookup_miss/dead_link/enrich_bug/no_field/ok; **ok 类型自动回写 brief + 重生成 Word**; enrich_bug 类型输出诊断报告供下一轮 regex 升级)
+
+**0.5.x** (基线):
 - [x] **信息收集 Word 模板化** (`info_template.py` + `prompts/info_collection.md`)
 - [x] **3 张表 schema** (Table 0 意向 / Table 1 采购 / Table 2 竞争对手)
 - [x] **横向 A4 + 列宽重分配** + 跨页表头重复 (`w:tblHeader`)
@@ -69,17 +84,19 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 | 文件 | 作用 | 行数 |
 |---|---|---|
 | `src/briefing/pipeline.py` | 主流程编排 (collect → archive → process → enrich → Word → 邮件) | ~370 |
-| `src/briefing/processor.py` | Claude 调用 + Brief 组装 + 预筛 + URL 反查 | ~870 |
-| `src/briefing/info_template.py` | 按 `信息收集.docx` 模板填表生成 Word | ~310 |
-| `src/briefing/enrich.py` | 访问 plap URL 抽预算/最高限价 | ~290 |
+| `src/briefing/processor.py` | Claude 调用 + Brief 组装 + 预筛 + URL 反查 + intent/purchase 候选池 | ~930 |
+| `src/briefing/info_template.py` | 按 `信息收集.docx` 模板填表生成 Word (含超链接 + autofit) | ~440 |
+| `src/briefing/enrich.py` | 0.6.x 混合 enrich (Layer 1 正则 + Layer 2 LLM + cross-validate) | ~520 |
+| `src/briefing/enrich_llm.py` | 0.6.x Layer 2 LLM 兜底 (Claude CLI 调, 4 并发, 60s timeout) | ~263 |
 | `src/briefing/archive.py` | jsonl 累积库 (append + load_window/recent) | ~200 |
 | `src/briefing/audit.py` | HTTP 接入审计 + Word 报告生成 | ~400 |
 | `src/briefing/push/mail.py` | 163 SMTP 发送 + multipart/mixed | ~180 |
-| `src/briefing/collectors/plap.py` | 军队采购网 while+total 翻页 | ~200 |
+| `src/briefing/collectors/plap.py` | 军队采购网 while+total 翻页 (默认 50 页) | ~200 |
 | `src/briefing/collectors/website.py` | 4 家竞品官网列表解析 | ~ |
 | `src/briefing/models.py` | Pydantic 数据模型 | ~150 |
 | `src/briefing/config.py` | 配置加载 (env, yaml) | ~100 |
 | `src/briefing/renderer.py` | 邮件 markdown/html 渲染 (classic 模式) | ~ |
+| `scripts/test_enrich_e2e.py` | 0.6.x enrich 端到端测试 (7 条已知 URL) | ~70 |
 
 ### 3.2 配置 & 模板
 
@@ -91,8 +108,9 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 | `config/sources.yaml` | 采集源列表 + plap max_pages 等 |
 | `config/user_profile.yaml` | 4 大板块 + 竞品清单 + 屏蔽词 |
 | `config/recipients.yaml` | 收件人 + BCC 名单 |
-| `prompts/info_collection.md` | Claude prompt (信息收集 3 张表) |
+| `prompts/info_collection.md` | Claude prompt (信息收集 3 张表, 0.6.x 加 # 采购意向候选 / # 采购公告候选 段) |
 | `prompts/market_brief.md` | Claude prompt (classic 模式, 已弃用主路径) |
+| `prompts/enrich_extract.md` | 0.6.x Layer 2 LLM 抽取预算/限价的 prompt (强制 "只输出真实金额") |
 | `schemas/info_collection.json` | Draft-07 JSON Schema |
 
 ### 3.3 数据 & 日志
@@ -111,39 +129,43 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 
 ---
 
-## 4. 数据流 (info 模式主路径)
+## 4. 数据流 (info 模式主路径, 0.6.x)
 
 ```
-collect_all()  →  raw[~4000]
+collect_all()  →  raw[~1060] (50 页 plap + 4 家竞品官网)
   ↓ dedupe + filter_blocklist
-blocked[~3993]
+blocked[~1034]
   ↓
-archive.append(blocked)             ← 全量入库, 不做 recent 过滤
-  ↓ archive.load_today() / load_recent(7d)
-today_items[~2583] + weekly_items[~1432]
+archive.append(blocked)                          ← 全量入库
   ↓
-_preselect_for_claude(200, 100)      ← 避免爆 Claude token
+从累积库取四桶:
+  ├ today_items  = archive.load_today()                          (~400 条, 给"今日条目"段)
+  ├ weekly_items = archive.load_recent(days=7, exclude_today=True)(~6300 条, 给"近期条目"段)
+  ├ intent_pool  = archive.load_recent(days=3, exclude_today=False) (~4000 条, 喂 Table 0)
+  ├ purchase_pool= archive.load_recent(days=3, exclude_today=False) (~4000 条, 喂 Table 1)
+  └ competitor_pool= load_recent(days=14)+filter competitor-*  (45 条, 喂 Table 2)
   ↓
-_filter_excluded_tenders()            ← 排除 中标/结果/变更/废标
+intent_pool  → _filter_intent_candidates → 281 → _filter_excluded → _preselect(200)
+purchase_pool→ _filter_purchase_candidates→1690→ _filter_excluded → _preselect(200)
   ↓
-[单独] archive.load_recent(14d) → 过滤 category=competitor-*
-competitor_items[45]                 ← 竞品 14 天独立窗口
+_build_user_prompt_info()                         ← 占位符替换 (6 段: today/recent/intent/purchase/competitor/wins)
   ↓
-[单独] _find_competitor_wins()       ← 竞品中标线索
+_call_claude()                                    ← Claude 整理为 3 张表 Brief (~265K 字 user prompt)
   ↓
-_build_user_prompt_info()            ← 占位符替换 (今天 + 周 + 竞品 + 中标)
+url_lookup 反查填 url                             ← processor._lookup_url (intent_pool + today + recent 三池合并)
   ↓
-_call_claude()                       ← Claude 整理为 3 张表 Brief
+enrich_brief()                                    ← 0.6.x 混合 enrich:
+                                                       Layer 1: 正则 (regex 抽取预算/限价, 免费)
+                                                       Layer 2: Claude CLI (失败或 >1000万 异常值, 收费, 60s timeout)
+                                                       Cross-validate: regex/llm ≥2x 时取小值
   ↓
-url_lookup 反查填 url                ← processor._lookup_url
+fill_info_template()                              ← 按 信息收集.docx 填表:
+                                                       项目名称 → 超链接 (蓝下划线, 跳转 plap URL)
+                                                       表格自动调整列宽 + 行高 (tblLayout autofit + tblW pct=5000)
   ↓
-enrich_brief()                       ← 访问 plap URL 抽预算/最高限价
+audit_to_docx()                                   ← 接入审计 Word (本地)
   ↓
-fill_info_template()                 ← 按 信息收集.docx 填表
-  ↓
-audit_to_docx()                      ← 接入审计 Word (本地)
-  ↓
-send_brief(include_body=False)       ← 邮件 multipart/mixed + 信息收集 docx 附件
+send_brief(include_body=False)                    ← 邮件 multipart/mixed + 信息收集 docx 附件
 ```
 
 ---
@@ -156,11 +178,21 @@ send_brief(include_body=False)       ← 邮件 multipart/mixed + 信息收集 d
 - 跨次去重 `get_recent_urls()` 只过滤"今天要发的邮件段"
 - `load_window` 用 `max(published, collected_at)` 解决 plap 老 published 影子 today 桶
 
-### 5.2 enrich 策略
+### 5.2 enrich 策略 (0.6.x 混合模式)
 
+- **Layer 1 正则** (`enrich._extract_*`):
+  - 预算: BS4 找 "预算金额（万元）" 表头 table, 累加数据行
+  - 限价: `print-content` div 内找 "最高限价", `X,XXX,XXX.XX 元` → 元/10000 = 万, 或 `X.XX 万元`
+  - 失败或空 → 标记 miss, 触发 Layer 2
+- **Layer 2 LLM** (`enrich_llm.llm_extract_batch`):
+  - 触发条件: miss (regex 没抽到) OR suspect (regex 命中 >1000万, 怀疑错)
+  - 并发 4 路 Claude CLI, 单次 60s timeout
+  - 8K HTML 字符压缩后喂 Claude, prompt 在 `prompts/enrich_extract.md`
+- **Cross-validate** (`enrich_brief`):
+  - regex / llm 比值 ≥ 2 倍 → 取小值 (防 regex 多算)
 - **只填空, 不覆盖**: `_apply_to_intent/purchase` 检查 `if budget and not it.budget`
 - **async**: `enrich_brief` 是 coroutine, 在 `_run_async` 内 await
-- **并发**: 8 路 httpx.AsyncClient (semaphore)
+- **并发**: Layer 1 用 8 路 httpx.AsyncClient, Layer 2 用 4 路
 - **失败处理**: 单 URL 失败返回空字符串, 不影响下游
 
 ### 5.3 预算/限价抽取规则 (enrich._extract_*)
@@ -202,13 +234,18 @@ send_brief(include_body=False)       ← 邮件 multipart/mixed + 信息收集 d
 ```bash
 INFO_MODE=info              # info (默认) | classic
 BRIEF_MODE=dual             # 仅 classic 模式生效: dual | today_only
-WEEKLY_WINDOW_DAYS=7        # Table 0/1 招标周窗口
+WEEKLY_WINDOW_DAYS=7        # "近期条目" 上下文窗口 (默认 7 天, 仅给 Claude 看趋势)
 COMPETITOR_WINDOW_DAYS=14   # Table 2 竞品窗口 (默认 14)
+INTENT_WINDOW_DAYS=3        # 0.6.x: Table 0 采购意向候选窗口 (today + prev 2, 默认 3)
+PURCHASE_WINDOW_DAYS=3      # 0.6.x: Table 1 采购公告候选窗口 (today + prev 2, 默认 3)
 DEDUP_WINDOW_HOURS=24       # 跨次去重窗口
 RECENT_DAYS=7               # 新鲜度过滤 (仅统计)
 MAIL_USER=xxx@163.com
 MAIL_PASSWORD=授权码        # 不是登录密码!
 MAIL_FROM_NAME=七〇六所市场情报组
+
+# enrich 相关 (0.6.x 混合模式)
+ENRICH_LLM_FALLBACK=true    # LLM 兜底开关 (false=只用 Layer 1 正则, 节省 token)
 ```
 
 ---
@@ -266,6 +303,53 @@ MAIL_FROM_NAME=七〇六所市场情报组
 ### 8.8 邮件 502 Bad Gateway
 - `28.cetc.com.cn` 偶发 502, 不影响主流程 (try/except 已包)
 - 完整错误堆栈在 logs/briefing.log
+
+### 8.9 0.6.x Table 0/1 候选池窗口 (D-9 修复)
+- ❌ 0.5.x: Table 0/1 只看今天, 周末/节假日数据稀疏 → Table 0 只有 5 行
+- ✅ 0.6.x: 单独 `intent_pool` (3 天) 喂 Table 0, `purchase_pool` (3 天) 喂 Table 1
+- 候选筛选: `_filter_intent_candidates` (channelPagemark=cgyx OR 标题含"采购意向/需求公示")
+                `_filter_purchase_candidates` (channelPagemark=cggg OR 标题含"采购公告/公开招标")
+- 节省 token: 3 天 × 1000 条 → 几百条 → 预筛 200 条喂 Claude
+
+### 8.10 0.6.x 混合 enrich cross-validate (D-10 修复)
+- ❌ Layer 1 正则累加错: "950,000" 出现两次 → 95+95=190万 (实际 95万)
+- ✅ Layer 2 LLM 抽到正确值, regex/llm 比值 ≥2 → 取小值
+- 触发条件: miss (regex 抽空) OR suspect (regex 命中 >1000万)
+- prompts/enrich_extract.md 强制 "只输出真实金额, 不要猜测"
+
+### 8.11 0.6.x max_price 填充率优化 (D-11 修复)
+- ❌ 11/28 Table 1 行 max_price 为空
+- 根因 1: `archive.jsonl` 7/1 之前的 plap URL 已下架 (404), Claude 看不到详情
+- 根因 2: `_lookup_url` substring 双向匹配在 ratio 0.56-0.68 也命中, 但 Claude 简化的标题比 archive title 短一半, 容易错指
+- 根因 3: enrich regex 只找 "最高限价", 漏掉 "预算限价/最高投标限价" 等同义词
+- ✅ 修复 1: `_lookup_url` substring 长度比 ≤ 3.0x + SequenceMatcher ratio ≥ 0.6 兜底 (10/11 命中, 错指率 0%)
+- ✅ 修复 2: enrich regex 扩展为 `最高限价|预算限价|最高投标限价|最高响应限价|最高报价限价`
+- 结果: max_price 填充率 17/28 (61%) → 28/35 (80%); budget 填充率 0/35 (0%) → 24/35 (69%)
+
+### 8.12 0.6.x JSON 嵌套引号容错 (D-12 修复)
+- ❌ Claude 输出 `""三基"考试培训系统..."` 这种内嵌 ASCII 双引号, JSON 解析失败
+- 根因: `_repair_inner_quotes` 用"上一个非空字符 in `,:[]}`"判断合法关闭, 但 "date" 后是字母 e, 误判为嵌套
+- ✅ 改 lookahead: 关闭引号后**下一个**非空字符是 `: , } ]` 才算合法关闭
+- 测试: 200+ 行 Claude 输出中含 3 处嵌套引号, 修复前 100% 失败, 修复后 100% 解析成功
+
+### 8.13 0.6.x 生成 Word 后空价格诊断 + 自动修复 (D-13)
+- 需求: Word 生成后扫 Table 0/1 中空 budget/max_price 行, 分类根因, 系统 bug 则自动修复
+- ✅ 新增 `src/briefing/diagnose.py` (`diagnose_and_repair` 入口, `_diagnose_one` 单 URL 分类, `_write_diagnosis_md` 报告)
+- 根因分类:
+  - `lookup_miss` — Claude 输出的 project_name 在 archive 找不到对应 URL
+  - `dead_link` — HTTP 404/503 (plap 公告已下架)
+  - `enrich_bug` — URL 200, 页面有金额关键词, 但 regex 没抽到
+  - `no_field` — URL 200, 页面真没有金额字段 (合规保留空)
+  - `network_error` — 网络异常
+  - `ok` — URL 200, regex 已抽到, 但 brief 没拿到 (→ **自动回写 brief + 重生成 Word**)
+- 诊断报告: `data/info/diagnose_{date}.md` (按根因分组, 每条含 snippet)
+- 实测 (2026-07-03): 10 个空价 → 4 ok 自动修复, 5 enrich_bug 报告, 1 lookup_miss 报告
+- 已知 enrich_bug 模式 (下次 regex 升级候选):
+  - `报价金额：数字（元）` (单一来源采购常见)
+  - `预算N万元` 无空格 ("设计费预算3万元")
+  - `预算金额(万元)` 表格但 cell 无值 (需求公示)
+- ⚠️ 用 stdlib logging (`log = logging.getLogger("briefing.diagnose")`), 必须 `%s`/`%d` 不能 `{}` (否则 TypeError: not all arguments converted)
+- ⚠️ diagnose_and_repair 在 `_run_async` 内 await, 不能同步调用
 
 ---
 
@@ -332,7 +416,9 @@ tail -100 logs/briefing.log
 - [ ] enrich 增加缓存层 (同 URL 不重复访问, 7 天内)
 - [ ] Table 2 竞品中标反查: 改为从公告 summary (description) 里匹配, 而不是 title
 - [ ] classic 模式回退测试 (INFO_MODE=classic 验证 process_dual 仍可用)
-- [ ] README 更新 (0.5.x 信息收集 Word 主路径, 替换旧的两段式)
+- [x] Table 0/1 候选池改 3 天窗口 (D-9 修复, 0.6.x)
+- [x] 混合 enrich cross-validate (D-10 修复, 0.6.x)
+- [x] Word 表格根据内容自动调整 + 项目名称超链接 (0.6.x)
 - [ ] send_history.json 空问题排查 (目前一直是 [])
 - [ ] 模板列宽微调 (Table 2 C5/C6/C7 列宽, 目前可能挤)
 
@@ -342,6 +428,7 @@ tail -100 logs/briefing.log
 
 | 版本 | 日期 | 改动 |
 |---|---|---|
+| 0.6.x | 2026-07-02 | Table 0/1 候选池改 3 天窗口 (INTENT_WINDOW_DAYS / PURCHASE_WINDOW_DAYS) + 混合 enrich (Layer 1 regex + Layer 2 LLM 兜底 + cross-validate) + Word 表格自适应 + 项目名称超链接 + plap 50 页 |
 | 0.5.x | 2026-06-28 | 信息收集 Word 模板化 + enrich 阶段 + 14 天竞品窗口 + Table 0/1 排除过滤 + 竞品中标线索 |
 | 0.4.x | 2026-06-25 | 邮件商机日报两段式 (today + weekly) + 跨次去重 |
 | 0.1 | 2025-xx-xx | 初始 4 家竞品采集 + Claude 处理 |

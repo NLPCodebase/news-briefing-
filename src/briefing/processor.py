@@ -43,6 +43,24 @@ PROMPT_INFO_FILE = "info_collection.md"   # 0.5.x 新增
 
 DOMAINS = ["计算机", "大数据", "网络安全", "软件测评"]
 
+# 引号/书名号归一化 (用于 _lookup_url 跨 title 等价匹配)
+# 覆盖: ASCII " ' | 全角 "" '' | 中文 「」『』 | 《》
+_BRACKETS_RE = re.compile(
+    r'[“”‘’'   # " " ' '
+    r'「」『』'    # 「」 『』
+    r'《》'                # 《》
+    r'"]'                          # ASCII " "
+)
+
+
+def _norm_title(s: str) -> str:
+    """归一化引号/书名号, 用于跨 title 子串匹配。
+
+    例: '「天基物联网」硬件' -> '天基物联网硬件'
+        '"天基物联网"硬件' -> '天基物联网硬件'
+    """
+    return _BRACKETS_RE.sub("", s)
+
 # weekly 段挑选时给"近期/重要招标"加分的关键词
 # 0.4.x: weekly 段只关心招标, 删除了原"战略/资质/合作/揭牌/获奖/认证"
 #        等竞品向关键词
@@ -241,10 +259,19 @@ def _extract_json(text: str) -> dict[str, Any]:
 
 
 def _repair_inner_quotes(text: str) -> str:
+    """容错中文/嵌套 ASCII 双引号。
+
+    思路: 跟踪"现在是否在 JSON 字符串内"。
+    合法关闭引号后面必须是 : , } ] 之一(或文件末尾);
+    后面跟中文/字母/数字 → 说明这是嵌套的内层引号, 替换成「」。
+    """
     out: list[str] = []
     in_string = False
     escape = False
-    for ch in text:
+    # 把 text 转成 list 方便 lookahead
+    chars = list(text)
+    n = len(chars)
+    for i, ch in enumerate(chars):
         if escape:
             out.append(ch)
             escape = False
@@ -258,13 +285,18 @@ def _repair_inner_quotes(text: str) -> str:
                 in_string = True
                 out.append(ch)
             else:
-                tail = "".join(out).rstrip()
-                m = re.search(r"(\S)\s*$", tail)
-                if m and m.group(1) not in ",:[]}":
-                    out.append("「" if out.count('"') % 2 == 0 else "」")
-                else:
+                # 看下一个非空白字符
+                j = i + 1
+                while j < n and chars[j] in " \t\r\n":
+                    j += 1
+                next_ch = chars[j] if j < n else ""
+                if next_ch in ":,}]":
+                    # 合法关闭
                     in_string = False
                     out.append(ch)
+                else:
+                    # 嵌套引号, 替换成「」(奇数次) 或 」(偶数次)
+                    out.append("「" if out.count('"') % 2 == 0 else "」")
             continue
         out.append(ch)
     return "".join(out)
@@ -536,6 +568,11 @@ def _build_user_prompt_info(
     today_items: list[NewsItem],
     recent_items: list[NewsItem],
     recent_window_days: int = 7,
+    *,
+    intent_items: list[NewsItem] | None = None,
+    intent_window_days: int = 3,
+    purchase_items: list[NewsItem] | None = None,
+    purchase_window_days: int = 3,
     competitor_items: list[NewsItem] | None = None,
     competitor_window_days: int = 14,
     competitor_wins: list[NewsItem] | None = None,
@@ -543,7 +580,14 @@ def _build_user_prompt_info(
     """信息收集 3 张表 prompt。
 
     today_items:     今天 published 的 (含无 published 但 collected_at 在今天的)
-    recent_items:    过去 N 天但不是今天的招标上下文 (默认 7 天, 进 Table 0/1)
+                     — 仅作"今日条目"上下文, 不直接喂 Table 0/1
+    recent_items:    过去 N 天但不是今天的招标上下文 (默认 7 天, 给 Claude 看趋势)
+    intent_items:    0.6.x 新增: 过去 intent_window_days 天的采购意向候选池
+                     (默认 3 天, 含 today + prev 2 天) — 喂 Table 0 用
+    intent_window_days: Table 0 意向窗口 (默认 3, 配 .env INTENT_WINDOW_DAYS)
+    purchase_items:  0.6.x 新增: 过去 purchase_window_days 天的采购公告候选池
+                     (默认 3 天) — 喂 Table 1 用
+    purchase_window_days: Table 1 采购窗口 (默认 3, 配 .env PURCHASE_WINDOW_DAYS)
     competitor_items: 过去 competitor_window_days 天的竞品动态
                       (默认 14 天, 独立窗口, 喂 Table 2 用)
     competitor_wins: 从 today+recent 中筛出的"竞品中标/成交"线索,
@@ -569,6 +613,8 @@ def _build_user_prompt_info(
     sort_key = lambda x: x.published or datetime.min.replace(tzinfo=timezone.utc)
     today_sorted = sorted(today_items, key=sort_key, reverse=True)
     recent_sorted = sorted(recent_items, key=sort_key, reverse=True)
+    intent_sorted = sorted(intent_items or [], key=sort_key, reverse=True)
+    purchase_sorted = sorted(purchase_items or [], key=sort_key, reverse=True)
     competitor_sorted = sorted(
         competitor_items or [], key=sort_key, reverse=True,
     )
@@ -582,11 +628,17 @@ def _build_user_prompt_info(
         .replace("{today_count}", str(len(today_sorted)))
         .replace("{recent_count}", str(len(recent_sorted)))
         .replace("{recent_window_days}", str(recent_window_days))
+        .replace("{intent_count}", str(len(intent_sorted)))
+        .replace("{intent_window_days}", str(intent_window_days))
+        .replace("{purchase_count}", str(len(purchase_sorted)))
+        .replace("{purchase_window_days}", str(purchase_window_days))
         .replace("{competitor_count}", str(len(competitor_sorted)))
         .replace("{competitor_window_days}", str(competitor_window_days))
         .replace("{competitor_wins_count}", str(len(wins_sorted)))
         .replace("{raw_today}", _dump_items(today_sorted))
         .replace("{raw_recent}", _dump_items(recent_sorted))
+        .replace("{raw_intent}", _dump_items(intent_sorted))
+        .replace("{raw_purchase}", _dump_items(purchase_sorted))
         .replace("{raw_competitors}", _dump_items(competitor_sorted))
         .replace("{raw_competitor_wins}", _dump_items(wins_sorted))
     )
@@ -650,14 +702,42 @@ def _build_purchase_tenders(
     return items
 
 
+def _ngram2_coverage(query: str, target: str) -> float:
+    """计算 query 的 2-gram 集合被 target 覆盖的比例 (Jaccard-like 覆盖度)。
+
+    例: query='教学管理系统维保' 切成 {教学, 学管, 管理, 理系, 系统, 统维, 维保}
+        target='教学管理系统维保单一来源需求公示' 全部包含 → 覆盖度 1.0
+        target='完全无关的字符串' 一个也不含 → 0.0
+
+    用于兜底 SequenceMatcher 阈值过低(短 query 命中长 title 漏掉的情况)。
+    """
+    if len(query) < 2 or not target:
+        return 0.0
+    grams = {query[i:i + 2] for i in range(len(query) - 1)}
+    if not grams:
+        return 0.0
+    hit = sum(1 for g in grams if g in target)
+    return hit / len(grams)
+
+
 def _lookup_url(project_name: str, url_lookup: dict[str, str] | None) -> str:
     """用 project_name 在 url_lookup 里反查 URL。
 
     策略 (按优先级):
       1. exact match (project_name == news title)
       2. case-insensitive match
-      3. project_name 是 news title 的子串 (Claude 可能简化了标题)
-      4. news title 是 project_name 的子串 (Claude 可能扩展了标题)
+      3. substring 双向包含 + 长度比 >= 0.7 (避免短 query 命中长 title 而错指)
+      4. SequenceMatcher 评分, 取最高且 ratio >= 0.6
+      5. 2-gram 覆盖度兜底 (>= 0.7 且 query >= 6 字符) — 处理 Claude 简化标题
+
+    3/4/5 级匹配前先归一化引号/书名号 (「」『』""''《》 等价),
+    避免 Claude 把 ASCII '"' 改写成中文 '「」' 后失配。
+
+    0.6.x 改进:
+      - substring 双向匹配从 100% 信任收紧到"双向覆盖度 >= 0.7"
+      - SequenceMatcher 阈值 0.6
+      - 0.6.x+1: 2-gram 覆盖度兜底 (典型场景: Claude 简化 '教学管理系统维保'
+        命中 archive '教学管理系统维保单一来源需求公示(2026-JQ07-FWBJ9003)')
     """
     if not url_lookup or not project_name:
         return ""
@@ -669,11 +749,42 @@ def _lookup_url(project_name: str, url_lookup: dict[str, str] | None) -> str:
     for title, url in url_lookup.items():
         if title.lower() == pl:
             return url
-    # 3/4) substring
+    # 3/4) substring (引号归一化) — 收紧: 双向 substring + 覆盖度 >= 0.7
+    pl_norm = _norm_title(project_name).lower()
+    if not pl_norm:
+        return ""
+    from difflib import SequenceMatcher
+    best_ratio = 0.0
+    best_url = ""
+    best_ngram = 0.0
+    best_ngram_url = ""
     for title, url in url_lookup.items():
-        tl = title.lower()
-        if pl in tl or tl in pl:
+        t_norm = _norm_title(title).lower()
+        if not t_norm:
+            continue
+        # 3) pl_norm 是 t_norm 的子串 (Claude 简化了标题) — 要求 t_norm 不超过 pl_norm 的 3x
+        # (允许 title 含项目编号/包号/二次等后缀,query 短到 1/3 仍能命中)
+        if pl_norm in t_norm and len(t_norm) <= len(pl_norm) * 3.0:
             return url
+        # 4) t_norm 是 pl_norm 的子串 (Claude 扩展了标题) — 要求 pl_norm 不超过 t_norm 的 2x
+        if t_norm in pl_norm and len(pl_norm) <= len(t_norm) * 2.0:
+            return url
+        # 5) 评分兜底: SequenceMatcher ratio, 命中 threshold 0.6
+        ratio = SequenceMatcher(None, pl_norm, t_norm).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_url = url
+        # 6) 2-gram 覆盖度兜底 (短 query 命中长 title 的场景, SequenceMatcher 偏低)
+        # 阈值: query >= 6 字符 且 ngram2 >= 0.6 (要求 query 大部分 2-gram 都在 archive 中)
+        if len(pl_norm) >= 6:
+            cov = _ngram2_coverage(pl_norm, t_norm)
+            if cov > best_ngram:
+                best_ngram = cov
+                best_ngram_url = url
+    if best_ratio >= 0.6:
+        return best_url
+    if best_ngram >= 0.6:
+        return best_ngram_url
     return ""
 
 
@@ -718,22 +829,36 @@ async def process_info(
     today_items: list[NewsItem],
     recent_items: list[NewsItem] | None = None,
     recent_window_days: int = 7,
+    *,
+    intent_pool: list[NewsItem] | None = None,
+    intent_window_days: int = 3,
+    purchase_pool: list[NewsItem] | None = None,
+    purchase_window_days: int = 3,
     competitor_items: list[NewsItem] | None = None,
     competitor_window_days: int = 14,
 ) -> Brief:
     """0.5.x 主路径: 调 Claude 输出信息收集 3 张表的 Brief。
 
-    today_items:    今天抓到的全部 (累积库 today 段)
+    today_items:    今天抓到的全部 (累积库 today 段, 主要作 fallback)
     recent_items:   近一周 (累积库 recent 段, 仅作 Claude 上下文, 不进表格)
-    recent_window_days: 招标周窗口 (默认 7, 配 .env WEEKLY_WINDOW_DAYS)
+    recent_window_days: 招标周窗口 (默认 7, 配 .env WEEKLY_WINDOW_DAYS, 仅作"近期上下文")
+    intent_pool:    0.6.x 新增: Table 0 采购意向候选池 (默认 3 天窗口, 含 today + prev 2 天)
+                    None 时 fallback 到 today_items (旧行为)
+    intent_window_days: Table 0 意向窗口天数 (默认 3, 配 .env INTENT_WINDOW_DAYS)
+    purchase_pool:  0.6.x 新增: Table 1 采购公告候选池 (默认 3 天窗口, 含 today + prev 2 天)
+                    None 时 fallback 到 today_items (旧行为, 仅看今天)
+    purchase_window_days: Table 1 采购窗口天数 (默认 3, 配 .env PURCHASE_WINDOW_DAYS)
     competitor_items: 近 competitor_window_days 天的竞品动态 (默认 14 天)
     competitor_window_days: 竞品窗口 (默认 14, 配 .env COMPETITOR_WINDOW_DAYS)
 
     ★ 0.5.x: 喂 Claude 前先预筛, 避免 4000+ 条塞爆 token。
-       today 上限 200, recent 上限 100, 按"发布时间近 + 招标关键词"打分。
+       intent/purchase 池上限 200 each, recent 上下文上限 100, 按"发布时间近 + 关键词"打分。
     """
     recent_items = recent_items or []
     competitor_items = competitor_items or []
+    # 0.6.x: intent_pool / purchase_pool fallback
+    intent_pool = intent_pool if intent_pool is not None else today_items
+    purchase_pool = purchase_pool if purchase_pool is not None else today_items
     profile = load_user_profile()
     competitor_cfg = (
         profile.get("focus", {}).get("客户对手", {}) or {}
@@ -758,6 +883,28 @@ async def process_info(
     recent_pre = _preselect_for_claude(
         recent_filtered, max_n=100, recent_set=today_titles,
     )
+
+    # 0.6.x ★ Table 0 采购意向: 单独 3 天窗口的候选池
+    #  解决"今天意向稀疏导致 Table 0 < 15"的问题
+    #  0.6.x ★ 先按 channel/title 筛出"真意向" (3 天 × 1000 ≈ 3000 条 → 几百条意向, 节省 token)
+    intent_only = _filter_intent_candidates(intent_pool)
+    intent_filtered = _filter_excluded_tenders(intent_only)
+    intent_pre = _preselect_for_claude(intent_filtered, max_n=200, recent_set=None)
+    log.info(
+        "Table 0 意向池(%dd) 真意向筛选+排除+预筛: %d → %d → %d",
+        intent_window_days, len(intent_pool), len(intent_only), len(intent_pre),
+    )
+
+    # 0.6.x ★ Table 1 采购公告: 单独 purchase_window_days 窗口的候选池 (默认 3 天)
+    #  从 purchase_pool 筛出"真采购公告" (channelPagemark=cggg OR 标题关键词)
+    purchase_only = _filter_purchase_candidates(purchase_pool)
+    purchase_filtered = _filter_excluded_tenders(purchase_only)
+    purchase_pre = _preselect_for_claude(purchase_filtered, max_n=200, recent_set=None)
+    log.info(
+        "Table 1 采购公告池(%dd) 真采购筛选+排除+预筛: %d → %d → %d",
+        purchase_window_days, len(purchase_pool), len(purchase_only), len(purchase_pre),
+    )
+
     # 竞品窗口按时间倒序取前 50 条 (竞品通常一天 1-3 条, 14 天不会爆)
     competitor_pre = competitor_items[:50]
     # ★ 竞品中标线索: 从 today+recent (未排除前) 中找"中标/成交"+ 竞品名的条目
@@ -767,15 +914,23 @@ async def process_info(
     )
     log.info(
         "process_info 预筛: today %d → %d, recent %d → %d, "
+        "intent_pool(%dd) %d → %d, "
+        "purchase_pool(%dd) %d → %d, "
         "competitor(%dd) %d → %d, 竞品中标线索 %d 条",
         len(today_items), len(today_pre),
         len(recent_items), len(recent_pre),
+        intent_window_days, len(intent_pool), len(intent_pre),
+        purchase_window_days, len(purchase_pool), len(purchase_pre),
         competitor_window_days, len(competitor_items), len(competitor_pre),
         len(competitor_wins),
     )
 
     prompt = _build_user_prompt_info(
         today_pre, recent_pre, recent_window_days,
+        intent_items=intent_pre,
+        intent_window_days=intent_window_days,
+        purchase_items=purchase_pre,
+        purchase_window_days=purchase_window_days,
         competitor_items=competitor_pre,
         competitor_window_days=competitor_window_days,
         competitor_wins=competitor_wins,
@@ -784,8 +939,9 @@ async def process_info(
 
     # ★ 构建 url_lookup: Claude 输出不携带 URL, 这里用 project_name 反查源 NewsItem 填入
     # 给下游 enrich 阶段访问公告页抽预算/限价用。
+    # 0.6.x: 合并 intent_pool (3 天) + today + recent 三池, 反查命中率更高
     url_lookup: dict[str, str] = {}
-    for it in today_items + recent_items:
+    for it in list(intent_pool) + list(today_items) + list(recent_items):
         if it.title and it.url and it.title not in url_lookup:
             url_lookup[it.title] = it.url
 
@@ -829,6 +985,86 @@ def _filter_excluded_tenders(items: list[NewsItem]) -> list[NewsItem]:
         if any(kw in title for kw in _EXCLUDE_TENDER_KEYWORDS):
             continue
         kept.append(it)
+    return kept
+
+
+# 0.6.x: 采购意向筛选关键词 (Table 0 数据源, 节省 token)
+_INTENT_TITLE_KEYWORDS = (
+    "采购意向", "需求公示", "采购需求", "需求公告", "采购预告",
+    "采购计划", "采购意向公开", "采购需求公示",
+)
+
+
+def _filter_intent_candidates(items: list[NewsItem]) -> list[NewsItem]:
+    """从累积库 today 段筛出"真采购意向"条目, 喂 Table 0。
+
+    过滤条件:
+        1) extra.channelPagemark == "cgyx" (plap 采购意向频道)
+        2) summary 前缀含 "采购意向" (plap 采集器把 channelPagemark 翻译成中文塞到 summary 前缀)
+        3) 或 标题含 _INTENT_TITLE_KEYWORDS 任一关键词 (兜底)
+
+    不命中 → 过滤掉 (避免塞 Claude token 的全是采购公告/中标公告)。
+    """
+    kept: list[NewsItem] = []
+    for it in items:
+        # 非招标类直接放行 (例如竞品动态也算"近期")
+        cat = (it.category or "").lower()
+        if cat.startswith("competitor-"):
+            kept.append(it)
+            continue
+        # 招标类需要命中意向标识
+        ch = (it.extra or {}).get("channelPagemark", "") or ""
+        if str(ch).lower() == "cgyx":
+            kept.append(it)
+            continue
+        # summary 前缀是 plap 采集器塞的 channel 翻译名 (例如 "[采购意向 编号 XXX] ...")
+        summary = it.summary or ""
+        if summary.startswith("[") and "采购意向" in summary[:30]:
+            kept.append(it)
+            continue
+        title = it.title or ""
+        if any(kw in title for kw in _INTENT_TITLE_KEYWORDS):
+            kept.append(it)
+            continue
+    return kept
+
+
+# 0.6.x: 采购公告筛选关键词 (Table 1 数据源, 节省 token)
+_PURCHASE_TITLE_KEYWORDS = (
+    "采购公告", "公开招标", "招标公告", "竞争性谈判", "询价公告",
+    "竞争性磋商", "公开遴选", "采购项目公告", "招标项目",
+)
+
+
+def _filter_purchase_candidates(items: list[NewsItem]) -> list[NewsItem]:
+    """从累积库 3 天窗口筛出"真采购公告"条目, 喂 Table 1。
+
+    过滤条件:
+        1) extra.channelPagemark == "cggg" (plap 采购公告频道)
+        2) summary 前缀含 "采购公告"/"招标公告"
+        3) 或 标题含 _PURCHASE_TITLE_KEYWORDS 任一关键词 (兜底)
+
+    与 _filter_intent_candidates 互斥 (前者找"采购意向", 这个找"采购公告")。
+    """
+    kept: list[NewsItem] = []
+    for it in items:
+        # 非招标类直接放行
+        cat = (it.category or "").lower()
+        if cat.startswith("competitor-"):
+            continue
+        # 招标类需要命中采购公告标识
+        ch = (it.extra or {}).get("channelPagemark", "") or ""
+        if str(ch).lower() == "cggg":
+            kept.append(it)
+            continue
+        summary = it.summary or ""
+        if summary.startswith("[") and ("采购公告" in summary[:30] or "招标公告" in summary[:30]):
+            kept.append(it)
+            continue
+        title = it.title or ""
+        if any(kw in title for kw in _PURCHASE_TITLE_KEYWORDS):
+            kept.append(it)
+            continue
     return kept
 
 

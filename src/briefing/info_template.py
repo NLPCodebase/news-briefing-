@@ -107,7 +107,7 @@ def fill_info_template(
 
     # 填数据
     for idx, item in enumerate(items0, 1):
-        _append_data_row(tables[0], [
+        _append_data_row(doc, tables[0], [
             str(idx),
             item.get("sector", ""),
             item.get("keywords", ""),
@@ -116,9 +116,9 @@ def fill_info_template(
             item.get("budget", ""),
             item.get("expected_purchase_time") or item.get("publish_date", ""),
             item.get("source_platform", ""),
-        ])
+        ], hyperlink_col=3, hyperlink_url=item.get("url", ""))
     for idx, item in enumerate(items1, 1):
-        _append_data_row(tables[1], [
+        _append_data_row(doc, tables[1], [
             str(idx),
             item.get("sector", ""),
             item.get("keywords", ""),
@@ -127,9 +127,9 @@ def fill_info_template(
             item.get("max_price") or item.get("budget", ""),
             item.get("source_platform", ""),
             item.get("remark", ""),
-        ])
+        ], hyperlink_col=3, hyperlink_url=item.get("url", ""))
     for idx, item in enumerate(competitors, 1):
-        _append_data_row(tables[2], [
+        _append_data_row(doc, tables[2], [
             str(idx),
             item.get("group", ""),
             item.get("unit", ""),
@@ -138,7 +138,11 @@ def fill_info_template(
             item.get("tech", ""),
             item.get("sensitive_event") or "无",
             item.get("source_platform", ""),
-        ])
+        ], hyperlink_col=2, hyperlink_url=item.get("url", ""))
+
+    # 表格自适应: 根据内容自动调整列宽 (auto-fit to content)
+    for ti in range(3):
+        _autofit_table(tables[ti])
 
     output.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output))
@@ -208,12 +212,24 @@ def _clear_template_rows(tbl) -> None:
         tbl._tbl.remove(tr)
 
 
-def _append_data_row(tbl, cells_text: list[str]) -> None:
+def _append_data_row(
+    doc: Document,
+    tbl,
+    cells_text: list[str],
+    *,
+    hyperlink_col: int | None = None,
+    hyperlink_url: str = "",
+) -> None:
     """复制 R0 的 w:tr XML 节点, 清空内容后写入新文本。
 
     这样做的好处:
         - 新行自动继承 R0 的 trPr / tcPr / tblPr 样式 (列宽、对齐、边框)
         - 不需要从零构造 w:tc, 降低 XML 出错风险
+
+    Args:
+        doc:           Document 对象 (hyperlink 注册到 doc.part 关系, 必须传)
+        hyperlink_col: 要做超链接的列索引 (None=不做)
+        hyperlink_url: 链接 URL (空字符串=不做)
     """
     ref_tr = tbl.rows[0]._tr
 
@@ -233,7 +249,7 @@ def _append_data_row(tbl, cells_text: list[str]) -> None:
 
     # 4. 按 cells_text 重建 tc
     ref_tcs = ref_tr.findall(qn("w:tc"))
-    for text, ref_tc in zip(cells_text, ref_tcs):
+    for col_idx, (text, ref_tc) in enumerate(zip(cells_text, ref_tcs)):
         tc = deepcopy(ref_tc)
         # 清空 tc 内所有 w:t
         for t_el in list(tc.iter(qn("w:t"))):
@@ -243,9 +259,14 @@ def _append_data_row(tbl, cells_text: list[str]) -> None:
         if p is not None:
             for r in list(p.findall(qn("w:r"))):
                 p.remove(r)
-            # 写入新 run
-            r = _build_run_xml(text or "")
-            p.append(r)
+            # 决定是否做超链接
+            if hyperlink_col is not None and col_idx == hyperlink_col and hyperlink_url:
+                link_run = _build_hyperlink_run_xml(doc, text or "", hyperlink_url)
+                p.append(link_run)
+            else:
+                # 写入新 run
+                r = _build_run_xml(text or "")
+                p.append(r)
         template_tr.append(tc)
 
     tbl._tbl.append(template_tr)
@@ -290,6 +311,123 @@ def _set_cell_text(cell, text: str, *, bold: bool = False, size: int = 10) -> No
     rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
     rPr.rFonts.set(qn("w:cs"), "SimSun")
     rPr.rFonts.set(qn("w:hAnsi"), "SimSun")
+
+
+# =============================================================================
+# 超链接 (项目名称 → URL)
+# =============================================================================
+
+def _build_hyperlink_run_xml(doc: Document, text: str, url: str):
+    """构造一个超链接 run: 蓝色下划线, 点击跳转到 url。
+
+    Word OOXML 写法:
+        <w:hyperlink r:id="rIdN">
+            <w:r>
+                <w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr>
+                <w:t>项目名称</w:t>
+            </w:r>
+        </w:hyperlink>
+    """
+    part = doc.part
+    # 1. 在 /word/_rels/document.xml.rels 添加 External 关系
+    rId = part.relate_to(
+        url,
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+        is_external=True,
+    )
+
+    # 2. 构造 w:hyperlink 节点
+    hyperlink = OxmlElement("w:hyperlink")
+    hyperlink.set(qn("r:id"), rId)
+
+    # 3. 构造 run (蓝色下划线)
+    r = OxmlElement("w:r")
+    rPr = OxmlElement("w:rPr")
+    rFonts = OxmlElement("w:rFonts")
+    rFonts.set(qn("w:ascii"), "SimSun")
+    rFonts.set(qn("w:eastAsia"), "SimSun")
+    rFonts.set(qn("w:hAnsi"), "SimSun")
+    rFonts.set(qn("w:cs"), "SimSun")
+    rPr.append(rFonts)
+    color = OxmlElement("w:color")
+    color.set(qn("w:val"), "0563C1")
+    rPr.append(color)
+    u = OxmlElement("w:u")
+    u.set(qn("w:val"), "single")
+    rPr.append(u)
+    sz = OxmlElement("w:sz")
+    sz.set(qn("w:val"), "20")
+    rPr.append(sz)
+    r.append(rPr)
+    t = OxmlElement("w:t")
+    t.text = text
+    t.set(qn("xml:space"), "preserve")
+    r.append(t)
+
+    hyperlink.append(r)
+    return hyperlink
+
+
+# =============================================================================
+# 表格自适应 (auto-fit to content)
+# =============================================================================
+
+def _autofit_table(tbl) -> None:
+    """让 Word 表格根据内容自动调整列宽 + 行高。
+
+    设置:
+        1) tbl.tblPr 加 <w:tblLayout w:type="autofit"/> → 列宽按内容比例分配
+        2) 表格总宽 100% (tblW pct=5000) → 占满页面可用宽度
+        3) trHeightRule "atLeast" + 默认行高 → 行高按内容自动撑开 (不固定)
+    """
+    tblPr = tbl._tbl.find(qn("w:tblPr"))
+    if tblPr is None:
+        tblPr = OxmlElement("w:tblPr")
+        tbl._tbl.insert(0, tblPr)
+
+    # 1) 删旧 tblLayout, 加 autofit
+    old_layout = tblPr.find(qn("w:tblLayout"))
+    if old_layout is not None:
+        tblPr.remove(old_layout)
+    layout = OxmlElement("w:tblLayout")
+    layout.set(qn("w:type"), "autofit")
+    tblPr.append(layout)
+
+    # 2) 表格总宽 100% (pct=5000 = 100%)
+    old_w = tblPr.find(qn("w:tblW"))
+    if old_w is not None:
+        tblPr.remove(old_w)
+    tblW = OxmlElement("w:tblW")
+    tblW.set(qn("w:w"), "5000")
+    tblW.set(qn("w:type"), "pct")
+    tblPr.append(tblW)
+
+    # 3) 网格列也按比例重设 (百分比, 总和 5000 = 100%)
+    #    从 _NEW_WIDTHS_CM 重算比例
+    total = sum(_NEW_WIDTHS_CM)
+    grid = tbl._tbl.find(qn("w:tblGrid"))
+    if grid is not None:
+        cols = grid.findall(qn("w:gridCol"))
+        for i, col in enumerate(cols):
+            if i < len(_NEW_WIDTHS_CM):
+                w_pct = int(round(_NEW_WIDTHS_CM[i] / total * 5000))
+                col.set(qn("w:w"), str(w_pct))
+
+    # 4) 行的 trHeight 设 atLeast (按内容自动撑高)
+    for tr in tbl._tbl.findall(qn("w:tr")):
+        trPr = tr.find(qn("w:trPr"))
+        if trPr is None:
+            trPr = OxmlElement("w:trPr")
+            tr.insert(0, trPr)
+        # 不强制行高 → 让 Word 按内容算
+        old_h = trPr.find(qn("w:trHeight"))
+        if old_h is not None:
+            trPr.remove(old_h)
+        # atLeast 380 twips ≈ 0.67cm, 一行字的最小高度
+        trHeight = OxmlElement("w:trHeight")
+        trHeight.set(qn("w:val"), "380")
+        trHeight.set(qn("w:hRule"), "atLeast")
+        trPr.append(trHeight)
 
 
 def _truncate(text: str, max_len: int) -> str:

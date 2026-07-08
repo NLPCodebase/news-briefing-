@@ -9,12 +9,13 @@
 | 维度 | 值 |
 |---|---|
 | 项目名 | `news-briefing` (内部代号) / 七〇六所市场信息收集日报 |
-| 版本 | `0.5.0` · Python `>=3.11` |
-| 数据源 | 4 个竞品官网 (电科28所 / 电科15所 / 电科云 / 空天院) + 军队采购网 (plap.mil.cn) |
+| 版本 | `0.6.0` · Python `>=3.11` |
+| 数据源 | 4 个竞品官网 (电科28所 / 电科15所 / 电科云 / 空天院) + 军队采购网 (plap.mil.cn, 50 页 ≈ 1000 条) |
 | AI 模型 | `claude-sonnet-4-6` (支持 API 或 Claude Code CLI 两种通道) |
+| 信息窗口 | Table 0 采购意向 / Table 1 采购公告 = **3 天滚动窗口** (today + prev 2) |
 | 邮件通道 | 163 SMTP (`smtp.163.com:465`, SSL) · multipart/mixed · 挂 1 个 docx 附件 |
 | 邮件主题 | `七〇六所市场商机日报 · YYYY-MM-DD` |
-| 报告模板 | `信息收集.docx` (项目根目录,横向 A4,3 张表) |
+| 报告模板 | `信息收集.docx` (项目根目录,横向 A4,3 张表,自适应列宽 + 项目名称超链接) |
 | 报告结构 | **3 张表**:Table 0 招标动态·意向 + Table 1 招标动态·采购 + Table 2 主要竞争对手 |
 | 累积库 | `data/archive/items.jsonl` (append-only jsonl,**全量入库,不漏**) |
 | 信息收集 Word | `data/info/info_collection_{date}.docx` (邮件附件) |
@@ -723,7 +724,7 @@ Processor 兜底:Claude 输出某家缺失时,`process_info._build_competitor_pr
 
 ---
 
-## 12. 信息收集 Word 模板 (0.5.x)
+## 12. 信息收集 Word 模板 (0.5.x → 0.6.x)
 
 ### 12.1 模板位置与备份
 
@@ -752,13 +753,13 @@ fill_info_template(
 )
 ```
 
-### 12.4 行数策略
+### 12.4 行数策略 (0.6.x: 3 天窗口)
 
-| 表 | 策略 |
-|---|---|
-| Table 0 | **不限行**,凡是命中 4 大板块关键词的全部 `add_row()`;硬上限 100 条,超量按"预算降序 + 时间近"截前 100,被截条数记入 `Brief.omitted_count.intent_omitted` |
-| Table 1 | **不限行**,同 Table 0 规则;硬上限 100 条,记入 `omitted_count.purchase_omitted` |
-| Table 2 | **按配置决定行数** — `user_profile.yaml.focus.客户对手.competitor_procurement` 列表条数;Claude 必须按此顺序输出,Processor 用 profile_cfg 兜底补齐 |
+| 表 | 候选池 (0.6.x) | 硬约束 | 排序 |
+|---|---|---|---|
+| Table 0 | `load_recent(days=3, exclude_today=False)` → 筛 `_filter_intent_candidates` (channelPagemark=cgyx 或 "采购意向/需求公示/采购需求" 标题) → 预筛 200 条喂 Claude | 至少 15 条,最多 100 条 (不足 15 时有多少填多少) | 预算降序 + 发布时间近 |
+| Table 1 | `load_recent(days=3, exclude_today=False)` → 筛 `_filter_purchase_candidates` (channelPagemark=cggg 或 "采购公告/公开招标/招标公告" 标题) → 预筛 200 条喂 Claude | 至少 15 条,最多 100 条 | 最高限价降序 + 发布时间近 |
+| Table 2 | `load_recent(days=14)+filter category=competitor-*` (前 50 条) | **严格** = `competitor_procurement` 配置条数 (默认 3) | 按 profile_cfg 顺序 |
 
 ### 12.5 列宽重分配 (横向 A4)
 
@@ -787,7 +788,30 @@ fill_info_template(
 - Processor 后处理兜底:`processor._truncate(s, _SUMMARY_MAX_LEN=100)` 强截断,加 `…` 省略号
 - Word 列宽 6.6cm + 10pt 字号 ≈ 每行 18 字;100 字 ≈ 5.5 行,不会爆行
 
-### 12.8 附录 (可选)
+### 12.8 表格自适应 (0.6.x)
+
+`_autofit_table(tbl)` 在 `fill_info_template` 末尾对 3 张表统一调用:
+
+| 设置 | 值 | 作用 |
+|---|---|---|
+| `w:tblLayout w:type="autofit"` | 开启 | 列宽按内容比例分配 (Word 重排) |
+| `w:tblW w:w="5000" w:type="pct"` | 100% | 表格总宽占满页面可用宽度 |
+| `w:gridCol` (8 列) | 按 `_NEW_WIDTHS_CM` 比例分配 | 列宽百分比和总和 5000 |
+| `w:trHeight hRule="atLeast" val="380"` | 0.67cm 最小 | 行高按内容撑开,不固定 |
+
+效果:Word 打开后, 表格列宽和行高都会**根据实际内容自动调整**,不会出现"内容溢出/挤压"。
+
+### 12.9 项目名称超链接 (0.6.x)
+
+`_build_hyperlink_run_xml(doc, text, url)` 在填表时对**项目名称列** (Table 0/1 C3, Table 2 C2 单位) 做超链接:
+
+- 颜色 `#0563C1` (Word 默认链接蓝)
+- 下划线 `single`
+- 点击跳转 plap 公告页
+
+实现:`doc.part.relate_to(url, ...is_external=True)` 注册外部关系 → 构造 `w:hyperlink r:id="rIdN"` 节点。Table 2 链接数通常为 0 (竞品来源是 cetc.com.cn / aircas.cas.cn, 不在 plap 域),这是正确的。
+
+### 12.10 附录 (可选)
 
 当 Table 0/1 数据 > 100 条时,被截掉的条目不进 Word,但 Brief.jsonl 完整保留供后续追溯。
 
@@ -971,6 +995,7 @@ python -m briefing daemon
 
 | 版本 | 日期 | 关键改动 |
 |---|---|---|
+| **0.6.0** | 2026-07-02 | **Table 0/1 候选池改 3 天窗口** (`INTENT_WINDOW_DAYS=3` / `PURCHASE_WINDOW_DAYS=3`): 从 `archive.load_recent(days=3, exclude_today=False)` 拉,经 `_filter_intent_candidates` / `_filter_purchase_candidates` 按 channelPagemark 筛,再预筛 200 条喂 Claude;解决"今天数据稀疏 Table 0 < 15"问题;**混合 enrich** (Layer 1 正则 + Layer 2 LLM 兜底 + cross-validate): 失败/异常触发 LLM, regex/llm ≥2x 取小值;**Word 表格自适应** (`tblLayout autofit` + `tblW pct=5000` + `trHeight atLeast`);**项目名称超链接** (蓝 0563C1 + 下划线, 跳 plap 公告);plap 翻页收紧到 50 页 (5-7 min 拿 ~1000 条);新增 `enrich_llm.py` (Layer 2 LLM 调 Claude CLI, 4 并发, 60s timeout) + `prompts/enrich_extract.md` (强制"只输出真实金额") + `scripts/test_enrich_e2e.py` (7 条已知 URL E2E 测试) |
 | **0.5.0** | 2026-06-27 | **信息收集 Word 模板化**: 按 `信息收集.docx` 模板填表生成 `data/info/info_collection_{date}.docx`,作为**唯一邮件附件**;新增 `info_template.py` (横向 A4 + 列宽重分配 + 跨页表头 + deepcopy 行) + `process_info` (3 张表 schema) + `Brief.intent_tenders/purchase_tenders/competitor_procurement/omitted_count` 4 字段;邮件改 multipart/mixed 挂附件;**D-1 plap while+total 翻页**(硬上限 200)+ **D-2 累积库 append 在跨次去重之前**(事实库不漏);`user_profile.focus.客户对手.competitor_procurement` 配置 Table 2 行数;旧 prompt/schemas 标记为 classic 回退 |
 | 0.4.0 | 2026-06-24 | 新增 **接入审计 + Word 报告** (`audit.py`); 每次 collect 记录每条 HTTP 请求, 产出本地 `access_audit_{date}.docx` 含访问统计 / 趋势对比 / 合规风险评级 / 原始条目摘要; 邮件 meta-bar 加审计链接 |
 | 0.3.0 | 2026-06-22 | 新增 **累积库 (jsonl) + 两段式报告 (today + weekly)**: 每天 collect 全量 append, 生成报告时按日期窗口拆桶; weekly 段预筛 120 条 |

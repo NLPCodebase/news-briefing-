@@ -21,6 +21,8 @@
 # 数据上下文
 - **今日条目** (今天 published 的, 共 {today_count} 条)
 - **近期条目** (过去 {recent_window_days} 天但不是今天, 已预筛, 共 {recent_count} 条)
+- **采购意向候选池** (过去 {intent_window_days} 天含今天, 已预筛, 共 {intent_count} 条 — 用于 Table 0)
+- **采购公告候选池** (过去 {purchase_window_days} 天含今天, 已预筛, 共 {purchase_count} 条 — 用于 Table 1)
 - **竞品动态** (过去 {competitor_window_days} 天, 已按时间倒序, 共 {competitor_count} 条 — 用于 Table 2)
 
 # 今日原始条目 (来自军采网/竞品官网, 按发布时间倒序)
@@ -31,6 +33,16 @@
 # 近期原始条目 (过去 {recent_window_days} 天, 按发布时间倒序)
 ```json
 {raw_recent}
+```
+
+# 采购意向候选 (过去 {intent_window_days} 天含今天, 按发布时间倒序, 仅作为 Table 0 的来源池)
+```json
+{raw_intent}
+```
+
+# 采购公告候选 (过去 {purchase_window_days} 天含今天, 按发布时间倒序, 仅作为 Table 1 的来源池)
+```json
+{raw_purchase}
 ```
 
 # 近期竞品动态 (过去 {competitor_window_days} 天, 仅 category 含 competitor-* 的, 按发布时间倒序)
@@ -52,11 +64,14 @@
 
 ## 一、招标动态·意向公告 (Table 0)
 
+**数据源**: 仅从 **# 采购意向候选** 段 ({intent_count} 条, 过去 {intent_window_days} 天含今天) 中筛选,
+不要从 # 今日条目 或 # 近期条目 段挑选 (那两段是 Table 1 / 上下文)。
+
 输出 intent_tenders 数组, **凡是命中 4 大板块关键词的意向全部输出, 不要主观筛掉**。
 每条按"预算金额降序 + 发布时间近"排序。
 
 **硬约束**:
-- 数量 ≤ 100 条 (超出按上述排序截前 100)
+- 数量: 至少 15 条, 最多 100 条 (按上述排序截前 100; 不足 15 时有多少填多少)
 - 字段 requirement 严格 ≤ 100 字
 - 没信息字段填 "" (空字符串)
 - 预算金额:原文披露则填, 否则填 "" (不要臆测)
@@ -72,11 +87,14 @@
 
 ## 二、招标动态·采购公告 (Table 1)
 
+**数据源**: 仅从 **# 采购公告候选** 段 ({purchase_count} 条, 过去 {purchase_window_days} 天含今天) 中筛选,
+不要从 # 今日条目 或 # 近期条目 段挑选 (那两段是上下文)。
+
 输出 purchase_tenders 数组, **凡是命中 4 大板块关键词的采购公告全部输出, 不要主观筛掉**。
 每条按"最高限价降序 + 发布时间近"排序。
 
 **硬约束**:
-- 数量 ≤ 100 条 (超出按上述排序截前 100)
+- 数量: 至少 15 条, 最多 100 条 (按上述排序截前 100; 不足 15 时有多少填多少)
 - 字段 summary 严格 ≤ 100 字
 - 没信息字段填 ""
 

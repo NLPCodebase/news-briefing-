@@ -86,7 +86,7 @@ sources:
   category: tender
   site_id: 404bb030-5be9-4070-85bd-c94b1473e8de   # 军采子站 UUID, 嵌入在列表页 inline script
   channel: c5bff13f-21ca-4dac-b158-cb40accd3035  # 频道 UUID, 同上
-  max_pages: 200        # 0.5.x: while+total 驱动翻页, 200 作硬上限兜底 (实际由 total 提前停)
+  max_pages: 50         # 0.6.x: 收紧到 50 页, 单次 run 5-7 min 即可拿到 ~1000 条 (够 Claude 选 shortlist 200)
   page_size: 20
   sleep: 1.5            # 提速 (上次 2.0 太慢)
   enabled: true

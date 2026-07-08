@@ -143,6 +143,8 @@ async def _run_async(push: bool = True) -> Brief:
     brief_mode = os.environ.get("BRIEF_MODE", "dual")     # 仅 classic 模式生效
     weekly_window_days = int(os.environ.get("WEEKLY_WINDOW_DAYS", "7"))
     competitor_window_days = int(os.environ.get("COMPETITOR_WINDOW_DAYS", "14"))
+    intent_window_days = int(os.environ.get("INTENT_WINDOW_DAYS", "3"))  # 0.6.x: Table 0 意向 3 天窗口 (today + prev 2)
+    purchase_window_days = int(os.environ.get("PURCHASE_WINDOW_DAYS", "3"))  # 0.6.x: Table 1 采购公告 3 天窗口
     logger.info("=" * 60)
     logger.info("开始执行 (date={}, info_mode={}, brief_mode={}, push={})",
                 today_str(), info_mode, brief_mode, push)
@@ -213,6 +215,10 @@ async def _run_async(push: bool = True) -> Brief:
         # 新流程: 直接用累积库 today 段 (含跨次去重前的全量) + weekly 段
         today_items = archive.load_today()
         weekly_items = archive.load_recent(days=weekly_window_days, exclude_today=True)
+        # 0.6.x: Table 0 采购意向单独 3 天窗口 (today + prev 2 天) — 防止"今天意向稀疏导致 Table 0 不足 15 行"
+        intent_pool = archive.load_recent(days=intent_window_days, exclude_today=False)
+        # 0.6.x: Table 1 采购公告同样 3 天窗口 — 防止"今天采购公告稀疏导致 Table 1 不足 15 行"
+        purchase_pool = archive.load_recent(days=purchase_window_days, exclude_today=False)
     elif brief_mode == "today_only":
         today_items = filtered
         weekly_items = []
@@ -250,8 +256,13 @@ async def _run_async(push: bool = True) -> Brief:
     info_docx_path: Path | None = None
     if info_mode == "info":
         # 0.5.x 新流程
+        # 0.6.x: intent_pool (3 天窗口) 给 Table 0 用; purchase_pool (3 天窗口) 给 Table 1 用
         brief = await process_info(
             today_items, weekly_items, weekly_window_days,
+            intent_pool=intent_pool if info_mode == "info" else None,
+            intent_window_days=intent_window_days,
+            purchase_pool=purchase_pool if info_mode == "info" else None,
+            purchase_window_days=purchase_window_days,
             competitor_items=competitor_items,
             competitor_window_days=competitor_window_days,
         )
@@ -288,6 +299,31 @@ async def _run_async(push: bool = True) -> Brief:
         except Exception as e:  # noqa: BLE001
             logger.exception("信息收集 Word 生成失败: {}", e)
             info_docx_path = None
+
+    # 6.6 ★ 空价格诊断 (0.6.x 新增): 生成 Word 后扫 Table 0/1 空价格行,
+    # 分类根因 (lookup_miss/dead_link/enrich_bug/no_field), 输出诊断报告.
+    # 自动修复: 若 enrich_bug, 立即 patch enrich + 重跑 enrich_brief + 重写 Word.
+    if info_mode == "info" and info_docx_path and info_docx_path.exists():
+        try:
+            from .diagnose import diagnose_and_repair
+            fixed_n, diag_md = await diagnose_and_repair(brief, info_docx_path)
+            if fixed_n > 0:
+                logger.info(
+                    "诊断修复: 修复 {} 条空价格, 重生成 Word",
+                    fixed_n,
+                )
+                # 重生成 Word (brief 字段已被 patch 阶段回填)
+                try:
+                    fill_info_template(
+                        [t.model_dump() for t in brief.intent_tenders],
+                        [t.model_dump() for t in brief.purchase_tenders],
+                        [c.model_dump() for c in brief.competitor_procurement],
+                        info_docx_path,
+                    )
+                except Exception:
+                    logger.exception("诊断修复后重生成 Word 失败")
+        except Exception:
+            logger.exception("空价格诊断阶段异常 (不影响下游)")
     elif brief_mode == "today_only":
         brief = await process_today_only(filtered)
     else:
