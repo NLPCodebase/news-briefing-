@@ -1,10 +1,11 @@
 """采集器集合。
 
-支持 4 种 source.type:
+支持 5 种 source.type:
   - hotlist:       CSS selector 抓热搜(预留)
   - github_trending: GitHub Trending(预留)
   - website:       HTML + CSS selector 抓任意官网(本期竞品采集)
   - plap:          军队采购网 freecms 分页爬虫(本期招标采集)
+  - wechat_rss:    微信公众号 RSS 订阅 (0.7.x 新增: 全军武器装备采购信息网-公众号)
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from .github import GitHubTrendingCollector
 from .hotlist import HotListCollector
 from .plap import PlapCollector
 from .website import WebsiteCollector
+from .wechat_rss import WechatRssCollector
 
 log = logging.getLogger("briefing.collectors")
 
@@ -60,6 +62,19 @@ def _build_collector(src: dict) -> BaseCollector | None:
             max_pages=int(src.get("max_pages", 3)),
             page_size=int(src.get("page_size", 20)),
             sleep=float(src.get("sleep", 2.0)),
+        )
+    if t == "wechat_rss":
+        # 0.7.x: 微信公众号 RSS 中转 (sources.yaml 里 url 字段就是 rss_url)
+        rss_url = src.get("url", "")
+        return WechatRssCollector(
+            name=src["name"],
+            url=rss_url,
+            category=src.get("category", "wechat"),
+            rss_url=rss_url,
+            date_from=src.get("date_from") or None,
+            date_to=src.get("date_to") or None,
+            max_articles=int(src.get("max_articles", 50)),
+            sleep=float(src.get("sleep", 1.5)),
         )
     log.warning("未知采集类型: %s (source=%s)", t, src.get("name"))
     return None

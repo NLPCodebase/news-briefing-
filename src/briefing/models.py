@@ -97,7 +97,7 @@ class IntentTenderItem(BaseModel):
     project_name: str                 # 项目名称
     requirement: str = ""             # ≤100 字需求概括 (Table 0 C4 列)
     budget: str = ""                  # 预算金额 (Table 0 C5 列)
-    publish_date: str = ""            # 预计采购时间 / 发布日期 (Table 0 C6 列)
+    publish_date: str = ""            # 信息发布时间 / 发布日期 (Table 0 C6 列, 字段名保持向后兼容)
     source_platform: str = ""         # 信息来源平台 (Table 0 C7 列)
     url: str = ""                     # 来源 URL (enrich 阶段访问此 URL 补全 budget)
 
@@ -125,6 +125,30 @@ class CompetitorProcurement(BaseModel):
     tech: str = ""                    # 技术动态 (Table 2 C5 列)
     sensitive_event: str = ""         # 敏感事件 (Table 2 C6 列, 查军采网-监督管理)
     source_platform: str = ""         # 信息来源平台 (Table 2 C7 列)
+
+
+class WechatArticleItem(BaseModel):
+    """Table 4+ 单条: 全军武器装备采购信息网 公众号文章 (0.7.x 新增)。
+
+    表格呈现方式: 每篇文章在 docx 里是 1 个独立的 Table 块
+      - 第 1 行 (合并): 文章标题
+      - 第 2..N+1 行: table_rows 1:1 还原 (RSS 原表结构)
+
+    数据流:
+      1. WechatRssCollector 拉 RSS → NewsItem.extra["table_rows"] = [[..],[..]]
+      2. processor 喂给 Claude 标题 + 表格预览 (≤200字), Claude 输出 sector/keywords/summary
+      3. pipeline 把 table_rows 从原始 NewsItem 透传回 WechatArticleItem
+      4. fill_info_template → append_wechat_blocks → 每个 WechatArticleItem = 1 个独立 Table
+    """
+
+    title: str                                # 文章标题 (去掉 [公众号名] 前缀)
+    title_date: str = ""                      # 标题里的日期 YYYY-MM-DD
+    sector: str = ""                          # 4 大板块之一 / "其他"
+    keywords: str = ""                        # 命中该板块的核心关键词 (用"、"分隔)
+    summary: str = ""                         # 60-80 字商机摘要 (Claude 输出)
+    table_rows: list[list[str]] = Field(default_factory=list)  # RSS 原表, Claude 输出后从 NewsItem 透传
+    url: str = ""                             # 文章原文链接
+    source_platform: str = "全军武器装备采购信息网-公众号"
 
 
 class OmittedCount(BaseModel):
@@ -169,3 +193,6 @@ class Brief(BaseModel):
     purchase_tenders: list[PurchaseTenderItem] = Field(default_factory=list)
     competitor_procurement: list[CompetitorProcurement] = Field(default_factory=list)
     omitted_count: OmittedCount = Field(default_factory=OmittedCount)
+
+    # ===== 0.7.x: 公众号文章 (Table 4+, 每篇文章 1 个独立 Table 块) =====
+    wechat_articles: list[WechatArticleItem] = Field(default_factory=list)

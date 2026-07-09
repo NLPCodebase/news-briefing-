@@ -145,6 +145,7 @@ async def _run_async(push: bool = True) -> Brief:
     competitor_window_days = int(os.environ.get("COMPETITOR_WINDOW_DAYS", "14"))
     intent_window_days = int(os.environ.get("INTENT_WINDOW_DAYS", "3"))  # 0.6.x: Table 0 意向 3 天窗口 (today + prev 2)
     purchase_window_days = int(os.environ.get("PURCHASE_WINDOW_DAYS", "3"))  # 0.6.x: Table 1 采购公告 3 天窗口
+    wechat_window_days = int(os.environ.get("WECHAT_WINDOW_DAYS", "7"))  # 0.7.x: 公众号文章 7 天窗口 (含今天)
     logger.info("=" * 60)
     logger.info("开始执行 (date={}, info_mode={}, brief_mode={}, push={})",
                 today_str(), info_mode, brief_mode, push)
@@ -211,6 +212,8 @@ async def _run_async(push: bool = True) -> Brief:
     # 4. 从累积库取两桶
     today_items: list[NewsItem]
     weekly_items: list[NewsItem]
+    # 0.7.x: wechat_pool 初始化 (info 模式才装载, 其它模式保持空)
+    wechat_pool: list[NewsItem] = []
     if info_mode == "info":
         # 新流程: 直接用累积库 today 段 (含跨次去重前的全量) + weekly 段
         today_items = archive.load_today()
@@ -219,6 +222,19 @@ async def _run_async(push: bool = True) -> Brief:
         intent_pool = archive.load_recent(days=intent_window_days, exclude_today=False)
         # 0.6.x: Table 1 采购公告同样 3 天窗口 — 防止"今天采购公告稀疏导致 Table 1 不足 15 行"
         purchase_pool = archive.load_recent(days=purchase_window_days, exclude_today=False)
+
+        # 0.7.x: 公众号桶 (独立窗口, 默认 7 天, 含今天) — 仅 category=wechat-*
+        raw_wechat = archive.load_recent(
+            days=wechat_window_days, exclude_today=False,
+        )
+        wechat_pool = [
+            it for it in raw_wechat
+            if (it.category or "").startswith("wechat-")
+        ]
+        logger.info(
+            "公众号桶 ({} 天窗口): 候选 {} 条, 过滤 category=wechat-* 后 {} 条",
+            wechat_window_days, len(raw_wechat), len(wechat_pool),
+        )
     elif brief_mode == "today_only":
         today_items = filtered
         weekly_items = []
@@ -265,6 +281,8 @@ async def _run_async(push: bool = True) -> Brief:
             purchase_window_days=purchase_window_days,
             competitor_items=competitor_items,
             competitor_window_days=competitor_window_days,
+            wechat_pool=wechat_pool,                       # 0.7.x 新增
+            wechat_window_days=wechat_window_days,         # 0.7.x 新增
         )
 
         # 6.4 ★ 访问 plap 公告页补全 budget/max_price
@@ -288,13 +306,14 @@ async def _run_async(push: bool = True) -> Brief:
                 [t.model_dump() for t in brief.purchase_tenders],
                 [c.model_dump() for c in brief.competitor_procurement],
                 info_docx_path,
+                wechat_articles=[w.model_dump() for w in brief.wechat_articles],  # 0.7.x 新增
             )
             logger.info(
                 "信息收集 Word 生成: {} ({:.1f} KB) — "
-                "intent={} purchase={} competitors={}",
+                "intent={} purchase={} competitors={} wechat_articles={}",
                 info_docx_path, info_docx_path.stat().st_size / 1024,
                 len(brief.intent_tenders), len(brief.purchase_tenders),
-                len(brief.competitor_procurement),
+                len(brief.competitor_procurement), len(brief.wechat_articles),
             )
         except Exception as e:  # noqa: BLE001
             logger.exception("信息收集 Word 生成失败: {}", e)
@@ -319,6 +338,7 @@ async def _run_async(push: bool = True) -> Brief:
                         [t.model_dump() for t in brief.purchase_tenders],
                         [c.model_dump() for c in brief.competitor_procurement],
                         info_docx_path,
+                        wechat_articles=[w.model_dump() for w in brief.wechat_articles],  # 0.7.x 新增
                     )
                 except Exception:
                     logger.exception("诊断修复后重生成 Word 失败")

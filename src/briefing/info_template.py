@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import logging
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,8 @@ from docx.enum.section import WD_ORIENTATION
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
+
+logger = logging.getLogger("briefing.info_template")
 
 
 # ===== 模板路径 =====
@@ -68,15 +71,18 @@ def fill_info_template(
     output: Path,
     *,
     template_path: Path | None = None,
+    wechat_articles: list[dict[str, Any]] | None = None,
 ) -> Path:
     """填充 信息收集.docx 模板, 保存到 output 路径。
 
     Args:
-        items0:       Table 0 招标动态·意向公告 (按预算倒序, 调用方负责截断到 ≤100)
-        items1:       Table 1 招标动态·采购公告 (同上)
-        competitors:  Table 2 主要竞争对手采购 (按 profile 配置顺序, 默认 3 行)
-        output:       输出 .docx 路径, 父目录会自动创建
-        template_path:可选自定义模板路径, 默认用 信息收集.docx
+        items0:          Table 0 招标动态·意向公告 (按预算倒序, 调用方负责截断到 ≤100)
+        items1:          Table 1 招标动态·采购公告 (同上)
+        competitors:     Table 2 主要竞争对手采购 (按 profile 配置顺序, 默认 3 行)
+        output:          输出 .docx 路径, 父目录会自动创建
+        template_path:   可选自定义模板路径, 默认用 信息收集.docx
+        wechat_articles: 0.7.x 新增 Table 4+ 公众号文章列表, 每篇对应 1 个独立 Table
+                          (标题合并 + RSS 原表 1:1 还原)。空列表 / None = 不追加。
 
     Returns:
         output 路径
@@ -143,6 +149,14 @@ def fill_info_template(
     # 表格自适应: 根据内容自动调整列宽 (auto-fit to content)
     for ti in range(3):
         _autofit_table(tables[ti])
+
+    # 0.7.x: 公众号表格块 (Table 4+) — 在 docx 末尾追加 N 个独立 Table
+    if wechat_articles:
+        wechat_stats = append_wechat_blocks(doc, wechat_articles)
+        logger.info(
+            "公众号表格块: 追加 %d 篇 (跳过 %d 个空表格), 章节标题已加",
+            wechat_stats["added"], wechat_stats["skipped_empty"],
+        )
 
     output.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output))
@@ -439,8 +453,131 @@ def _truncate(text: str, max_len: int) -> str:
     return text[: max_len - 1].rstrip() + "…"
 
 
+# =============================================================================
+# 0.7.x: 公众号表格块 (Table 4+) — 在 docx 末尾追加若干独立 Table
+# =============================================================================
+
+def append_wechat_blocks(
+    doc: Document,
+    articles: list[dict[str, Any]],
+    *,
+    section_title: str = "招标动态·全军武器装备采购信息网（公众号）",
+) -> dict[str, Any]:
+    """在 doc 末尾追加若干个公众号表格块, 每篇 1 个独立 Table (0.7.x 新增)。
+
+    行为:
+      1. 加 1 个章节大标题段落 (只在有数据时加)
+      2. 每篇文章 = 1 个独立 Table:
+         - 第 1 行合并所有单元格, 写文章标题 (Q3)
+         - 第 2..N+1 行 RSS 原表 1:1 还原 (Q1 照搬, 不重排)
+         - 跳过图片 (Q4): cells 已是纯文本
+
+    Args:
+        doc:           Document 对象 (在 fill_info_template 内已 open, 直接 append)
+        articles:      公众号文章 records (来自 brief.wechat_articles), 每条格式:
+                       {
+                         "title": "2026年07月03日...",
+                         "table_rows": [["序号", "项目名称", ...], ["1", "...", ...], ...],
+                         "sector": "...",
+                         "summary": "...",
+                         "url": "...",
+                       }
+        section_title: 整段的章节大标题
+
+    Returns:
+        {
+          "added": int,            # 实际追加的 Table 数
+          "blocks": [{"title": str}],  # 追加的标题列表
+          "skipped_empty": int,    # 表格为空的文章数 (跳过)
+        }
+    """
+    if not articles:
+        return {"added": 0, "blocks": [], "skipped_empty": 0}
+
+    # 1) 章节大标题段落
+    title_p = doc.add_paragraph()
+    run = title_p.add_run(section_title)
+    run.bold = True
+    run.font.size = Pt(14)
+
+    added = 0
+    skipped_empty = 0
+    blocks: list[dict[str, Any]] = []
+
+    for i, art in enumerate(articles):
+        rows = art.get("table_rows") or []
+        if not rows:
+            skipped_empty += 1
+            logger.debug("[wechat-docx] 跳过空表格: article[%d] title=%s", i, art.get("title", "")[:40])
+            continue
+        title = art.get("title") or ""
+        _append_wechat_table(doc, title=title, rows=rows)
+        blocks.append({"title": title})
+        added += 1
+
+    return {"added": added, "blocks": blocks, "skipped_empty": skipped_empty}
+
+
+def _append_wechat_table(doc: Document, *, title: str, rows: list[list[str]]) -> None:
+    """在 doc 末尾 append 1 个独立 Table, 第 1 行合并单元格写标题 (0.7.x 新增)。
+
+    表格结构 (按 Q1/Q3 决定):
+      - 第 1 行: 合并所有单元格, 写文章标题 (Q3)
+      - 第 2 行: 原 rows[0] (表头: 序号/项目名称/... 等列名, 完整保留)
+      - 第 3..N+1 行: 原 rows[1..] (数据, 原样还原)
+
+    Args:
+        doc:   Document 对象
+        title: 文章标题 (合并到第 1 行)
+        rows:  RSS 原表二维数组 [[col1, col2, ...], ...], 含原表头作为 rows[0]
+    """
+    if not rows:
+        return
+
+    # 统一列数 (取所有行的最大列数, 不足填空字符串)
+    col_count = max(len(r) for r in rows)
+    norm_rows = [r + [""] * (col_count - len(r)) for r in rows]
+
+    # 创建表格: 1 行标题 + len(rows) 行数据 (含原表头)
+    table = doc.add_table(rows=len(norm_rows) + 1, cols=col_count)
+    table.style = "Table Grid"
+
+    # 第 1 行: 合并所有单元格, 写文章标题 (Q3)
+    first_row = table.rows[0]
+    merged_cell = first_row.cells[0]
+    for j in range(1, col_count):
+        merged_cell.merge(first_row.cells[j])
+    merged_cell.text = title
+    for para in merged_cell.paragraphs:
+        for run in para.runs:
+            run.bold = True
+            run.font.size = Pt(11)
+            run.font.name = "SimSun"
+            rPr = run._element.rPr
+            if rPr is not None:
+                rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+                rPr.rFonts.set(qn("w:cs"), "SimSun")
+                rPr.rFonts.set(qn("w:hAnsi"), "SimSun")
+
+    # 第 2..N+1 行: 原 rows 原样还原 (含原表头, Q1 照搬)
+    for i, row in enumerate(norm_rows):
+        for j, val in enumerate(row):
+            cell = table.rows[i + 1].cells[j]
+            cell.text = val if val else ""
+            for para in cell.paragraphs:
+                for run in para.runs:
+                    run.font.size = Pt(9)
+                    run.font.name = "SimSun"
+                    rPr = run._element.rPr
+                    if rPr is not None:
+                        rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+                        rPr.rFonts.set(qn("w:cs"), "SimSun")
+                        rPr.rFonts.set(qn("w:hAnsi"), "SimSun")
+
+
 __all__ = [
     "fill_info_template",
+    "append_wechat_blocks",
     "TEMPLATE_PATH",
     "_NEW_WIDTHS_CM",
 ]

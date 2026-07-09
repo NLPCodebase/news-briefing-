@@ -3,6 +3,7 @@ httpx>=0.27
 beautifulsoup4>=4.12
 lxml>=5.0
 pycryptodome>=3.20   # plap.mil.cn RSA 加密头 (nsssjss)
+feedparser>=6.0.11   # 微信公众号 RSS XML 解析 (0.7.x: 全军武器装备采购信息网-公众号)
 
 # AI
 anthropic>=0.40

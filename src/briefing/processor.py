@@ -576,6 +576,8 @@ def _build_user_prompt_info(
     competitor_items: list[NewsItem] | None = None,
     competitor_window_days: int = 14,
     competitor_wins: list[NewsItem] | None = None,
+    wechat_items: list[NewsItem] | None = None,
+    wechat_window_days: int = 7,
 ) -> str:
     """信息收集 3 张表 prompt。
 
@@ -592,6 +594,9 @@ def _build_user_prompt_info(
                       (默认 14 天, 独立窗口, 喂 Table 2 用)
     competitor_wins: 从 today+recent 中筛出的"竞品中标/成交"线索,
                      给 Claude 写到 Table 2 对应单位的 market 字段
+    wechat_items:    0.7.x 新增: 公众号文章候选 (category=wechat-*)
+                     — 喂 Claude 分类用 (title + 表格预览 ≤200字, 完整 table_rows 不喂)
+    wechat_window_days: 公众号文章窗口 (默认 7, 配 .env WECHAT_WINDOW_DAYS)
     """
     profile = load_user_profile()
     ignore = profile.get("ignore_keywords", [])
@@ -619,6 +624,16 @@ def _build_user_prompt_info(
         competitor_items or [], key=sort_key, reverse=True,
     )
     wins_sorted = sorted(competitor_wins or [], key=sort_key, reverse=True)
+    # 0.7.x: 公众号文章按 title_date 倒序 (max 50 篇喂 Claude, 防 token 爆)
+    wechat_sorted = sorted(
+        wechat_items or [], key=sort_key, reverse=True,
+    )[:50]
+
+    # 0.7.x: 构造 raw_wechat — 每篇标题 + 表格预览 (≤200字), 不喂完整表格
+    raw_wechat_dump = json.dumps(
+        _dump_wechat_for_prompt(wechat_sorted, max_preview_chars=200),
+        ensure_ascii=False, indent=2,
+    )
 
     return (
         template
@@ -635,13 +650,45 @@ def _build_user_prompt_info(
         .replace("{competitor_count}", str(len(competitor_sorted)))
         .replace("{competitor_window_days}", str(competitor_window_days))
         .replace("{competitor_wins_count}", str(len(wins_sorted)))
+        .replace("{wechat_count}", str(len(wechat_sorted)))
+        .replace("{wechat_window_days}", str(wechat_window_days))
         .replace("{raw_today}", _dump_items(today_sorted))
         .replace("{raw_recent}", _dump_items(recent_sorted))
         .replace("{raw_intent}", _dump_items(intent_sorted))
         .replace("{raw_purchase}", _dump_items(purchase_sorted))
         .replace("{raw_competitors}", _dump_items(competitor_sorted))
         .replace("{raw_competitor_wins}", _dump_items(wins_sorted))
+        .replace("{raw_wechat}", raw_wechat_dump)
     )
+
+
+def _dump_wechat_for_prompt(
+    items: list[NewsItem],
+    *,
+    max_preview_chars: int = 200,
+) -> list[dict]:
+    """为 Claude 准备公众号文章的"轻量预览": 标题 + 表格预览 (前 3 行, ≤max_preview_chars)。
+
+    table_rows 完整版**不喂 Claude** (防 token 爆), 只喂摘要预览。
+    完整 table_rows 会在 Claude 输出后, 通过 title 反查从原始 NewsItem 透传。
+    """
+    out: list[dict] = []
+    for it in items:
+        rows = it.extra.get("table_rows", [])
+        # 表格预览: 前 3 行用 " | " 拼接, 截到 max_preview_chars 字
+        preview_parts: list[str] = []
+        for row in rows[:3]:
+            preview_parts.append(" | ".join(str(c) for c in row if c))
+        preview = " || ".join(preview_parts)[:max_preview_chars]
+        out.append({
+            "title": it.title,
+            "title_date": it.extra.get("title_date", ""),
+            "url": it.url,
+            "table_preview": preview,
+            "table_row_count": len(rows),
+            "table_col_count": it.extra.get("table_col_count", 0),
+        })
+    return out
 
 
 def _build_intent_tenders(
@@ -699,6 +746,71 @@ def _build_purchase_tenders(
         ))
     if len(items) > _MAX_PURCHASE:
         items = items[:_MAX_PURCHASE]
+    return items
+
+
+# 0.7.x: 公众号文章组装 (Table 4+) — Claude 只分类, table_rows 从原始 NewsItem 透传
+def _build_wechat_articles(
+    raw: list[dict[str, Any]],
+    wechat_pool: list[NewsItem],
+) -> list["WechatArticleItem"]:
+    """组装 Table 4+ 公众号文章 (0.7.x 新增)。
+
+    Claude 输出 wechat_articles 数组 (含 title / sector / keywords / summary),
+    table_rows / url 从原始 wechat_pool 按 title 反查透传 (Claude 不重新生成表格)。
+
+    Args:
+        raw:         Claude 输出的 wechat_articles 列表
+        wechat_pool: 原始 NewsItem 列表 (table_rows 在 extra["table_rows"])
+
+    Returns:
+        list[WechatArticleItem], 整体 ≤ 30 篇 (Claude prompt 硬约束)
+    """
+    from .models import WechatArticleItem
+    # 1) title → NewsItem 反查表
+    title_to_item: dict[str, NewsItem] = {}
+    for it in wechat_pool or []:
+        if it.title:
+            title_to_item[it.title] = it
+
+    items: list[WechatArticleItem] = []
+    for art in raw or []:
+        title = str(art.get("title", "")).strip()
+        if not title:
+            continue
+        # 2) 反查 table_rows / url
+        orig = title_to_item.get(title)
+        table_rows: list[list[str]] = []
+        url = ""
+        title_date = ""
+        if orig is not None:
+            table_rows = orig.extra.get("table_rows", []) or []
+            url = orig.url
+            title_date = orig.extra.get("title_date", "")
+        # 3) 没匹配上 → 该 article 跳过 (没表格可填)
+        if not table_rows:
+            log.warning(
+                "[wechat] Claude 输出的 article title 在 wechat_pool 反查失败, 跳过: %s",
+                title[:60],
+            )
+            continue
+        items.append(WechatArticleItem(
+            title=title,
+            title_date=str(art.get("title_date", "")).strip() or title_date,
+            sector=str(art.get("sector", "")).strip() or "其他",
+            keywords=str(art.get("keywords", "")).strip(),
+            summary=_truncate(str(art.get("summary", "")).strip(), 80),
+            table_rows=table_rows,
+            url=url,
+            source_platform=str(art.get("source_platform", "")).strip() or "全军武器装备采购信息网-公众号",
+        ))
+    # 整体 ≤ 30 篇 (Claude prompt 硬约束)
+    if len(items) > 30:
+        items = items[:30]
+    log.info(
+        "wechat_articles 组装: Claude 输出 %d 条 → 反查透传 %d 条 (≤30)",
+        len(raw or []), len(items),
+    )
     return items
 
 
@@ -836,8 +948,10 @@ async def process_info(
     purchase_window_days: int = 3,
     competitor_items: list[NewsItem] | None = None,
     competitor_window_days: int = 14,
+    wechat_pool: list[NewsItem] | None = None,
+    wechat_window_days: int = 7,
 ) -> Brief:
-    """0.5.x 主路径: 调 Claude 输出信息收集 3 张表的 Brief。
+    """0.5.x 主路径: 调 Claude 输出信息收集 3 张表的 Brief (0.7.x 扩 Table 4+ 公众号)。
 
     today_items:    今天抓到的全部 (累积库 today 段, 主要作 fallback)
     recent_items:   近一周 (累积库 recent 段, 仅作 Claude 上下文, 不进表格)
@@ -850,12 +964,17 @@ async def process_info(
     purchase_window_days: Table 1 采购窗口天数 (默认 3, 配 .env PURCHASE_WINDOW_DAYS)
     competitor_items: 近 competitor_window_days 天的竞品动态 (默认 14 天)
     competitor_window_days: 竞品窗口 (默认 14, 配 .env COMPETITOR_WINDOW_DAYS)
+    wechat_pool:    0.7.x 新增: 公众号文章候选池 (category=wechat-*)
+                    — 喂 Claude 分类 (sector/keywords/summary)
+                    — table_rows 从这里透传 (不重新生成)
+    wechat_window_days: 公众号窗口 (默认 7, 配 .env WECHAT_WINDOW_DAYS)
 
     ★ 0.5.x: 喂 Claude 前先预筛, 避免 4000+ 条塞爆 token。
        intent/purchase 池上限 200 each, recent 上下文上限 100, 按"发布时间近 + 关键词"打分。
     """
     recent_items = recent_items or []
     competitor_items = competitor_items or []
+    wechat_pool = wechat_pool if wechat_pool is not None else []
     # 0.6.x: intent_pool / purchase_pool fallback
     intent_pool = intent_pool if intent_pool is not None else today_items
     purchase_pool = purchase_pool if purchase_pool is not None else today_items
@@ -916,13 +1035,14 @@ async def process_info(
         "process_info 预筛: today %d → %d, recent %d → %d, "
         "intent_pool(%dd) %d → %d, "
         "purchase_pool(%dd) %d → %d, "
-        "competitor(%dd) %d → %d, 竞品中标线索 %d 条",
+        "competitor(%dd) %d → %d, 竞品中标线索 %d 条, 公众号(%dd) %d 篇",
         len(today_items), len(today_pre),
         len(recent_items), len(recent_pre),
         intent_window_days, len(intent_pool), len(intent_pre),
         purchase_window_days, len(purchase_pool), len(purchase_pre),
         competitor_window_days, len(competitor_items), len(competitor_pre),
         len(competitor_wins),
+        wechat_window_days, len(wechat_pool),
     )
 
     prompt = _build_user_prompt_info(
@@ -934,6 +1054,8 @@ async def process_info(
         competitor_items=competitor_pre,
         competitor_window_days=competitor_window_days,
         competitor_wins=competitor_wins,
+        wechat_items=wechat_pool,
+        wechat_window_days=wechat_window_days,
     )
     data = await _call_claude(prompt)
 
@@ -951,6 +1073,12 @@ async def process_info(
         data.get("competitor_procurement", []), competitor_cfg
     )
 
+    # 0.7.x: 公众号文章 — Claude 只分类 (sector/keywords/summary),
+    # table_rows 从 wechat_pool 透传 (按 title 反查)
+    wechat_articles = _build_wechat_articles(
+        data.get("wechat_articles", []), wechat_pool,
+    )
+
     omitted_raw = data.get("omitted_count", {}) or {}
     omitted = OmittedCount(
         intent_omitted=int(omitted_raw.get("intent_omitted", 0) or 0),
@@ -965,6 +1093,7 @@ async def process_info(
         purchase_tenders=purchase,
         competitor_procurement=competitors,
         omitted_count=omitted,
+        wechat_articles=wechat_articles,
     )
 
 

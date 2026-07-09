@@ -24,6 +24,7 @@
 - **采购意向候选池** (过去 {intent_window_days} 天含今天, 已预筛, 共 {intent_count} 条 — 用于 Table 0)
 - **采购公告候选池** (过去 {purchase_window_days} 天含今天, 已预筛, 共 {purchase_count} 条 — 用于 Table 1)
 - **竞品动态** (过去 {competitor_window_days} 天, 已按时间倒序, 共 {competitor_count} 条 — 用于 Table 2)
+- **公众号文章候选** (过去 {wechat_window_days} 天, 含今天, 共 {wechat_count} 篇 — 用于 Table 4+)
 
 # 今日原始条目 (来自军采网/竞品官网, 按发布时间倒序)
 ```json
@@ -55,9 +56,16 @@
 {raw_competitor_wins}
 ```
 
+# 公众号文章候选 (过去 {wechat_window_days} 天, 按发布时间倒序, 仅作为 Table 4+ 的来源池)
+每篇格式: 标题 / 标题日期 / 表格预览(前 3 行拼接, ≤200字) / 原文链接
+```json
+{raw_wechat}
+```
+
 # category 字段(本期只会出现这几类):
 #   - "tender" : 军采网采购公告 / 采购意向 (Table 0/1 数据源)
 #   - "competitor-15" / "competitor-28" / "competitor-cloud" / "competitor-aircas" : 4 家竞品官网
+#   - "wechat-junheng" : 全军武器装备采购信息网-公众号 (Table 4+ 数据源, 0.7.x 新增)
 #   - channelPagemark = "cggg" → 采购公告; = "XXCG" → 信息公告; = "JDJCJGCG" → 监督处罚(可填"敏感事件"列)
 
 # ===== 你的任务 =====
@@ -106,6 +114,38 @@
   - max_price:       最高限价 (如 "¥80万")
   - source_platform: "军采网-采购公告" 或 "全军武器装备采购信息网"
   - remark:          备注 (默认 "", 可标"涉密"等)
+
+## 五、招标动态·全军武器装备采购信息网（公众号）(Table 4+, 0.7.x 新增)
+
+**数据源**: 仅从 **# 公众号文章候选** 段 ({wechat_count} 篇, 过去 {wechat_window_days} 天) 中筛选,
+不要从 # 今日条目 / # 近期条目 段挑选。
+
+**docx 呈现方式 (重要, 区别于 Table 0/1/2)**: 每篇文章在 docx 里对应 **1 个独立的 Table 块** (Table 4, 5, 6, ...),
+不与 Table 0/1/2 合并。具体:
+- 第 1 行: 合并所有单元格, 写文章标题 (去掉 [公众号名] 前缀)
+- 第 2..N+1 行: **table_rows 字段 1:1 还原 RSS 原表格** (含原表头, 列数/行数完全动态)
+
+**Claude 任务**: 你只需要**分类 + 摘要**, **不要重新生成表格内容**。table_rows 字段会从原始 NewsItem 透传,
+你只要保证 article 对象的 title 字段**与 # 公众号文章候选 段对应条目的 title 完全一致** (透传用)。
+
+**硬约束**:
+- 数量: 0-30 篇 (按发布时间倒序, 命中的全填, 不命中可空)
+- sector: 4 大板块之一 (命中则填), 不命中填 "其他"
+- keywords: 命中该板块的核心关键词 (用"、"分隔), 不命中填 ""
+- summary: 60-80 字商机摘要 (强调"对七〇六所的潜在机会")
+- title: **必须与 # 公众号文章候选 段的 title 完全一致** (用于反查 table_rows 透传)
+- table_rows: **二维数组, 透传自原始 NewsItem, 不要重新生成**
+- source_platform: 固定填 "全军武器装备采购信息网"
+
+每条结构:
+  - title:          文章标题 (去掉 [公众号名] 前缀, 与 # 公众号文章候选 段 title 一致)
+  - title_date:     YYYY-MM-DD (从 title 提取, 可与 # 公众号文章候选 段 title_date 一致)
+  - sector:         板块
+  - keywords:       命中关键词
+  - summary:        60-80 字商机摘要
+  - table_rows:     二维数组, 透传自 RSS 原表
+  - url:            文章原文链接 (透传)
+  - source_platform: "全军武器装备采购信息网"
 
 ## 三、主要竞争对手 (Table 2)
 
@@ -183,7 +223,22 @@
   "omitted_count": {{
     "intent_omitted": 0,
     "purchase_omitted": 0
-  }}
+  }},
+  "wechat_articles": [
+    {{
+      "title": "2026年07月03日互联网新增2条军队采购需求、80条军队采购公告",
+      "title_date": "2026-07-03",
+      "sector": "网络安全",
+      "keywords": "等保测评、密码合规",
+      "summary": "60-80字商机摘要...",
+      "table_rows": [
+        ["序号", "项目名称", "统一编码", "信息栏目", "密级", "有效时限", "在线对接"],
+        ["1", "某发射车维修保障设备配套建设项目", "HLJDGG20260708085", "军队公告-公开招标", "公开", "2026/07/15", "否"]
+      ],
+      "url": "https://mp.weixin.qq.com/s/...",
+      "source_platform": "全军武器装备采购信息网"
+    }}
+  ]
 }}
 ```
 

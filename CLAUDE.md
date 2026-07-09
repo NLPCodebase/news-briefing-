@@ -22,8 +22,9 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 
 ## 1. 项目一句话
 
-每天 6 次自动采集 **4 家竞品官网** + **军队采购网**,通过 Claude 整理为
-3 张表的「信息收集 Word」(招标动态·意向 / 招标动态·采购 / 主要竞争对手),
+每天 6 次自动采集 **4 家竞品官网** + **军队采购网** + **全军武器装备采购信息网-公众号**,通过 Claude 整理为
+3 张模板表的「信息收集 Word」(招标动态·意向 / 招标动态·采购 / 主要竞争对手)
+**+ 末尾动态追加 N 个公众号文章块** (Table 4+, 每篇 1 个独立 Table, RSS 原表 1:1 还原),
 作为附件通过 163 邮箱发出,同时本地落盘接入审计 Word。
 
 ---
@@ -32,20 +33,36 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 
 | 项 | 值 |
 |---|---|
-| 版本 | **0.6.x** (intent/purchase 3 天窗口 + 混合 enrich + Word 自适应 + 超链接) |
+| 版本 | **0.7.x** (公众号 RSS 第 4 模块 + Table 0 C6 "预计采购时间" → "信息发布时间") |
 | Python | >= 3.11 |
 | 主路径 | `INFO_MODE=info` (默认) → `process_info` → `fill_info_template` → 邮件附件 |
 | 回退路径 | `INFO_MODE=classic` → `process_dual` → 邮件正文 (markdown) |
 | Claude 模型 | `claude-sonnet-4-6` (经 Claude Code CLI 调用) |
 | enrich 模型 | `claude-sonnet-4-6` (Layer 2 LLM 抽取预算/限价, 同 CLI 通道) |
 | 邮件通道 | 163 SMTP_SSL (`smtp.163.com:465`), multipart/mixed, 挂 1 个 docx 附件 |
-| 模板 | `信息收集.docx` (项目根目录, 横向 A4, 3 张表) |
+| 模板 | `信息收集.docx` (项目根目录, 横向 A4, 3 张模板表 + 末尾动态追加公众号 Table) |
 | 累积库 | `data/archive/items.jsonl` (append-only, 事实库) |
 | 接入审计 | `data/audit/access_events.jsonl` + `access_audit_{run_id}.docx` (本地) |
 
 ### 2.1 已完成的改造
 
-**0.6.x** (当前):
+**0.7.x** (当前):
+- [x] **公众号「全军武器装备采购信息网」RSS 接入 (第 4 模块)**
+  - 新建 `src/briefing/collectors/wechat_rss.py` (~260 行, 复用 student-v2 v0.7.2 设计)
+  - 走 RSS 中转 (wechatrss.waytomaster.com), feedparser 解析, BS4 抽第一个 `<table>`
+  - 时间过滤按"标题里的日期" (Q5), 非 RSS pubDate
+  - 新增 `WechatArticleItem` 模型 + `Brief.wechat_articles` 字段
+  - 新增 `append_wechat_blocks` / `_append_wechat_table`, docx 末尾按"每篇 1 个独立 Table"追加, 标题合并单元格写文章标题
+  - Claude prompt 加 # 公众号文章候选 段, 第 5 任务段 ("Table 4+"); Claude **只分类不还原表格** (`table_rows` 从原始 NewsItem 透传)
+  - table_rows 预览限 ≤200 字/篇 (防 Claude prompt token 爆)
+  - 复用 archive.jsonl, category=`wechat-junheng` 自然入库, 无独立 wechat.json
+  - 新增 `_build_wechat_articles()` 按 title 反查原 NewsItem 重接 `table_rows`
+  - 新增 env var `WECHAT_WINDOW_DAYS=7` (公众号桶独立窗口, 含今天)
+- [x] **Table 0 C6 列名** "预计采购时间" → "信息发布时间" (更准确反映数据语义)
+  - 仅改 docx 模板表头; 数据字段 `publish_date` / `expected_purchase_time` 名保留 (向后兼容, 双 fallback 不动)
+  - README.md 列宽说明 + models.py 注释同步更新
+
+**0.6.x**:
 - [x] **混合 enrich** (Layer 1 正则快/免费 + Layer 2 LLM 兜底, 含 cross-validate)
 - [x] **Table 0 / Table 1 候选池改 3 天窗口** (`INTENT_WINDOW_DAYS=3`, `PURCHASE_WINDOW_DAYS=3`)
   防止"今天意向/采购稀疏导致 Word 表格 < 15 行"
@@ -84,8 +101,8 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 | 文件 | 作用 | 行数 |
 |---|---|---|
 | `src/briefing/pipeline.py` | 主流程编排 (collect → archive → process → enrich → Word → 邮件) | ~370 |
-| `src/briefing/processor.py` | Claude 调用 + Brief 组装 + 预筛 + URL 反查 + intent/purchase 候选池 | ~930 |
-| `src/briefing/info_template.py` | 按 `信息收集.docx` 模板填表生成 Word (含超链接 + autofit) | ~440 |
+| `src/briefing/processor.py` | Claude 调用 + Brief 组装 + 预筛 + URL 反查 + intent/purchase/wechat 候选池 | ~1030 |
+| `src/briefing/info_template.py` | 按 `信息收集.docx` 模板填表生成 Word (含超链接 + autofit + 公众号块追加) | ~590 |
 | `src/briefing/enrich.py` | 0.6.x 混合 enrich (Layer 1 正则 + Layer 2 LLM + cross-validate) | ~520 |
 | `src/briefing/enrich_llm.py` | 0.6.x Layer 2 LLM 兜底 (Claude CLI 调, 4 并发, 60s timeout) | ~263 |
 | `src/briefing/archive.py` | jsonl 累积库 (append + load_window/recent) | ~200 |
@@ -93,7 +110,8 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 | `src/briefing/push/mail.py` | 163 SMTP 发送 + multipart/mixed | ~180 |
 | `src/briefing/collectors/plap.py` | 军队采购网 while+total 翻页 (默认 50 页) | ~200 |
 | `src/briefing/collectors/website.py` | 4 家竞品官网列表解析 | ~ |
-| `src/briefing/models.py` | Pydantic 数据模型 | ~150 |
+| `src/briefing/collectors/wechat_rss.py` | **0.7.x 新增** 公众号「全军武器装备采购信息网」RSS 采集器 | ~275 |
+| `src/briefing/models.py` | Pydantic 数据模型 (含 0.7.x `WechatArticleItem`) | ~165 |
 | `src/briefing/config.py` | 配置加载 (env, yaml) | ~100 |
 | `src/briefing/renderer.py` | 邮件 markdown/html 渲染 (classic 模式) | ~ |
 | `scripts/test_enrich_e2e.py` | 0.6.x enrich 端到端测试 (7 条已知 URL) | ~70 |
@@ -129,43 +147,50 @@ INFO_MODE=info DEDUP_WINDOW_HOURS=0 python -m briefing run-once
 
 ---
 
-## 4. 数据流 (info 模式主路径, 0.6.x)
+## 4. 数据流 (info 模式主路径, 0.7.x)
 
 ```
-collect_all()  →  raw[~1060] (50 页 plap + 4 家竞品官网)
+collect_all()  →  raw[~1063] (50 页 plap + 4 家竞品官网 + 1 个公众号 RSS)
   ↓ dedupe + filter_blocklist
-blocked[~1034]
+blocked[~1037]
   ↓
-archive.append(blocked)                          ← 全量入库
+archive.append(blocked)                          ← 全量入库, 公众号条目 category=wechat-junheng
   ↓
-从累积库取四桶:
-  ├ today_items  = archive.load_today()                          (~400 条, 给"今日条目"段)
-  ├ weekly_items = archive.load_recent(days=7, exclude_today=True)(~6300 条, 给"近期条目"段)
-  ├ intent_pool  = archive.load_recent(days=3, exclude_today=False) (~4000 条, 喂 Table 0)
-  ├ purchase_pool= archive.load_recent(days=3, exclude_today=False) (~4000 条, 喂 Table 1)
-  └ competitor_pool= load_recent(days=14)+filter competitor-*  (45 条, 喂 Table 2)
+从累积库取五桶:
+  ├ today_items    = archive.load_today()                          (~400 条, 给"今日条目"段)
+  ├ weekly_items   = archive.load_recent(days=7, exclude_today=True)(~6300 条, 给"近期条目"段)
+  ├ intent_pool    = archive.load_recent(days=3, exclude_today=False) (~4000 条, 喂 Table 0)
+  ├ purchase_pool  = archive.load_recent(days=3, exclude_today=False) (~4000 条, 喂 Table 1)
+  ├ competitor_pool= load_recent(days=14)+filter competitor-*  (45 条, 喂 Table 2)
+  └ wechat_pool    = load_recent(days=7, exclude_today=False)+filter wechat-*  (~3 条/天, 喂 Table 4+)
   ↓
-intent_pool  → _filter_intent_candidates → 281 → _filter_excluded → _preselect(200)
-purchase_pool→ _filter_purchase_candidates→1690→ _filter_excluded → _preselect(200)
+intent_pool    → _filter_intent_candidates → 281 → _filter_excluded → _preselect(200)
+purchase_pool  → _filter_purchase_candidates→1690→ _filter_excluded → _preselect(200)
+wechat_pool    → 直接全部送 Claude (≤30 篇)
   ↓
-_build_user_prompt_info()                         ← 占位符替换 (6 段: today/recent/intent/purchase/competitor/wins)
+_build_user_prompt_info()                         ← 占位符替换 (7 段: today/recent/intent/purchase/competitor/wins/wechat)
+                                                     raw_wechat: 标题 + 标题日期 + 表格预览 ≤200字/篇 (防 token 爆)
   ↓
-_call_claude()                                    ← Claude 整理为 3 张表 Brief (~265K 字 user prompt)
+_call_claude()                                    ← Claude 整理为 3+ 张表 Brief (~270K 字 user prompt)
+                                                     wechat_articles: Claude 只分类 (sector/keywords/summary), table_rows 透传自 NewsItem
   ↓
 url_lookup 反查填 url                             ← processor._lookup_url (intent_pool + today + recent 三池合并)
+_build_wechat_articles()                         ← 0.7.x 按 title 反查原 NewsItem, 重接 table_rows (Claude 输出后)
   ↓
-enrich_brief()                                    ← 0.6.x 混合 enrich:
+enrich_brief()                                    ← 0.6.x 混合 enrich (只对 plap 招标):
                                                        Layer 1: 正则 (regex 抽取预算/限价, 免费)
                                                        Layer 2: Claude CLI (失败或 >1000万 异常值, 收费, 60s timeout)
                                                        Cross-validate: regex/llm ≥2x 时取小值
+                                                       (公众号表不经过 enrich, 价格空白属于正常)
   ↓
 fill_info_template()                              ← 按 信息收集.docx 填表:
-                                                       项目名称 → 超链接 (蓝下划线, 跳转 plap URL)
-                                                       表格自动调整列宽 + 行高 (tblLayout autofit + tblW pct=5000)
+                                                       3 张模板表: 项目名称 → 超链接, 表格自动调整
+                                                       末尾追加: append_wechat_blocks(wechat_articles) → 每篇 1 个独立 Table
+                                                                章节大标题 + 标题合并行 + table_rows 1:1 还原
   ↓
-audit_to_docx()                                   ← 接入审计 Word (本地)
+audit_to_docx()                                   ← 接入审计 Word (本地, 含 1 条 RSS HTTP 事件)
   ↓
-send_brief(include_body=False)                    ← 邮件 multipart/mixed + 信息收集 docx 附件
+send_brief(include_body=False)                    ← 邮件 multipart/mixed + 信息收集 docx 附件 (含 Table 4+)
 ```
 
 ---
@@ -238,6 +263,7 @@ WEEKLY_WINDOW_DAYS=7        # "近期条目" 上下文窗口 (默认 7 天, 仅�
 COMPETITOR_WINDOW_DAYS=14   # Table 2 竞品窗口 (默认 14)
 INTENT_WINDOW_DAYS=3        # 0.6.x: Table 0 采购意向候选窗口 (today + prev 2, 默认 3)
 PURCHASE_WINDOW_DAYS=3      # 0.6.x: Table 1 采购公告候选窗口 (today + prev 2, 默认 3)
+WECHAT_WINDOW_DAYS=7        # 0.7.x: 公众号文章候选窗口 (含今天, 默认 7)
 DEDUP_WINDOW_HOURS=24       # 跨次去重窗口
 RECENT_DAYS=7               # 新鲜度过滤 (仅统计)
 MAIL_USER=xxx@163.com
@@ -351,6 +377,15 @@ ENRICH_LLM_FALLBACK=true    # LLM 兜底开关 (false=只用 Layer 1 正则, 节
 - ⚠️ 用 stdlib logging (`log = logging.getLogger("briefing.diagnose")`), 必须 `%s`/`%d` 不能 `{}` (否则 TypeError: not all arguments converted)
 - ⚠️ diagnose_and_repair 在 `_run_async` 内 await, 不能同步调用
 
+### 8.14 0.7.x 公众号 RSS 接入注意点
+- ❌ `WechatRssCollector.collect()` 早期**未接受 `recorder` kwarg**, `collect_all()` 统一传 `recorder=audit` → **TypeError 静默失败**, 整个公众号源 0 条入 archive (smoke test 时未察觉, preview 才暴露)
+- ✅ 现已修: `collect(*, recorder=None, **kwargs)` + 把 1 次 RSS HTTP 封装成 `AccessEvent` 走 `recorder.record()`
+- ⚠️ RSS HTML 表格偶尔有合并单元格 (`rowspan`/`colspan`), `_extract_table_rows` 简化为按 `<tr>` × `<td>` 拿 (公众号表格基本无合并, 偶尔漏 1-2 个不致命)
+- ⚠️ RSS 中转站 (waytomaster.com) 是第三方, 可能挂掉 / 限流 — 挂掉时本模块 0 条, 不影响 plap/竞品
+- ⚠️ Claude prompt 里喂的是 `table_preview` (前 3 行 + ≤200 字), **不是完整 table_rows**, 防 token 爆; 完整 rows 在 `_build_wechat_articles()` 按 title 反查 NewsItem 重接
+- ⚠️ 公众号表的 budget/max_price 列是空的, **不经过 enrich** (enrich 只对 plap 招标), diagnose.py 不扫公众号行
+- ⚠️ `sources.yaml` 里 wechat_rss 源的 `url` 字段 = RSS URL; 默认 `date_from`/`date_to` 为今日 00:00 ~ 23:59 (留空自动), 历史窗口要改 `WECHAT_WINDOW_DAYS` env var
+
 ---
 
 ## 9. 常见操作命令
@@ -419,8 +454,11 @@ tail -100 logs/briefing.log
 - [x] Table 0/1 候选池改 3 天窗口 (D-9 修复, 0.6.x)
 - [x] 混合 enrich cross-validate (D-10 修复, 0.6.x)
 - [x] Word 表格根据内容自动调整 + 项目名称超链接 (0.6.x)
+- [x] 公众号「全军武器装备采购信息网」RSS 接入 (0.7.x 第 4 模块)
+- [x] Table 0 C6 "预计采购时间" → "信息发布时间" (0.7.x 列名优化)
 - [ ] send_history.json 空问题排查 (目前一直是 [])
 - [ ] 模板列宽微调 (Table 2 C5/C6/C7 列宽, 目前可能挤)
+- [ ] 公众号 RSS 多源 fallback (waytomaster 挂了时备选 RSS, YAGNI 暂缓)
 
 ---
 
@@ -428,6 +466,7 @@ tail -100 logs/briefing.log
 
 | 版本 | 日期 | 改动 |
 |---|---|---|
+| 0.7.x | 2026-07-08 | 公众号「全军武器装备采购信息网」RSS 接入 (第 4 模块: docx 末尾动态追加, 每篇 1 个独立 Table, RSS 原表 1:1 还原; Claude 只分类, table_rows 透传自 NewsItem) + Table 0 C6 列名 "预计采购时间" → "信息发布时间" + 新 env var `WECHAT_WINDOW_DAYS=7` |
 | 0.6.x | 2026-07-02 | Table 0/1 候选池改 3 天窗口 (INTENT_WINDOW_DAYS / PURCHASE_WINDOW_DAYS) + 混合 enrich (Layer 1 regex + Layer 2 LLM 兜底 + cross-validate) + Word 表格自适应 + 项目名称超链接 + plap 50 页 |
 | 0.5.x | 2026-06-28 | 信息收集 Word 模板化 + enrich 阶段 + 14 天竞品窗口 + Table 0/1 排除过滤 + 竞品中标线索 |
 | 0.4.x | 2026-06-25 | 邮件商机日报两段式 (today + weekly) + 跨次去重 |
